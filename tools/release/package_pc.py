@@ -8,6 +8,7 @@ Manifest: {"artifacts":[{"path":"vrfusion_ui.exe","file":"ui/vrfusion_ui.exe",
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager, nullcontext
 import hashlib
 import json
 import os
@@ -48,6 +49,7 @@ REPARSE = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
 MAX_PC_ARCHIVE_BYTES = 200 * 1024 * 1024
 MAX_PC_MEMBER_BYTES = 200 * 1024 * 1024
 MAX_PC_EXPANDED_BYTES = 400 * 1024 * 1024
+PC_CHUNK_BYTES = 1024 * 1024
 
 
 def bounded_read(stream, limit: int, error: str) -> bytes:
@@ -101,8 +103,12 @@ def inside(root: Path, relative: str) -> Path:
 def version_and_payload(repo: Path) -> tuple[str, list[str]]:
     # The updater and compiled UI require the exact canonical ASCII bytes.
     # Never accept whitespace here and then copy a version they reject.
-    version = inside(repo, VERSION_FILE).read_bytes().decode("ascii")
-    if (len(version) > 31 or not re.fullmatch(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)", version)
+    with inside(repo, VERSION_FILE).open("rb") as stream:
+        version_bytes = stream.read(32)
+    if len(version_bytes) > 31:
+        raise ValueError("invalid canonical release version")
+    version = version_bytes.decode("ascii")
+    if (not re.fullmatch(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)", version)
             or any(int(part) > 2147483647 for part in version.split("."))):
         raise ValueError("invalid canonical release version")
     manifest = ET.parse(inside(repo, "app_src/AndroidManifest.xml")).getroot()
@@ -128,27 +134,105 @@ def version_and_payload(repo: Path) -> tuple[str, list[str]]:
     return version, sorted(paths)
 
 
-def portable_bytes(repo: Path, name: str, binaries: dict[str, bytes]) -> bytes:
+def bounded_chunks(stream, limit: int, error: str):
+    """Read at most the remaining budget plus one sentinel byte, in chunks."""
+    if limit < 0 or os.fstat(stream.fileno()).st_size > limit:
+        raise ValueError(error)
+    observed = 0
+    while True:
+        chunk = stream.read(min(PC_CHUNK_BYTES, limit - observed + 1))
+        if not chunk:
+            return
+        observed += len(chunk)
+        if observed > limit:
+            raise ValueError(error)
+        yield chunk
+
+
+def member_budget(total: int) -> tuple[int, str]:
+    remaining = MAX_PC_EXPANDED_BYTES - total
+    if MAX_PC_MEMBER_BYTES <= remaining:
+        return MAX_PC_MEMBER_BYTES, "PC expanded member exceeds updater limit"
+    return remaining, "PC expanded payload exceeds updater limit"
+
+
+def stream_portable_member(repo: Path, name: str, artifacts, total: int, write) -> tuple[int, str]:
+    """Hash exactly the chunks handed to the ZIP (or a no-op verifier sink)."""
     if name in BINARIES:
-        return binaries[name]
-    data = read_pc_input(inside(repo, name))
+        return artifacts.stream_member(name, total, write)
+    digest = hashlib.sha256()
+    observed = 0
+
+    def emit(chunk):
+        nonlocal observed
+        add_pc_member(total, observed + len(chunk))
+        digest.update(chunk)
+        write(chunk)
+        observed += len(chunk)
+
+    path = inside(repo, name)
     if name == "LICENSE":
-        notices = read_pc_input(inside(repo, H2_NOTICES))
-        if not notices:
+        # Preserve the exact existing LICENSE merge, including arbitrary
+        # interior CR/LF runs, without retaining an unbounded trailing run.
+        # Both passes are on one descriptor. The second raw hash/size must
+        # agree with the first before the temporary ZIP can be published.
+        with path.open("rb") as stream:
+            error = "PC expanded member exceeds updater limit"
+            first = hashlib.sha256()
+            raw_size = trimmed_size = 0
+            for chunk in bounded_chunks(stream, MAX_PC_MEMBER_BYTES, error):
+                first.update(chunk)
+                stripped = len(chunk.rstrip(b"\r\n"))
+                if stripped:
+                    trimmed_size = raw_size + stripped
+                raw_size += len(chunk)
+            stream.seek(0)
+            second = hashlib.sha256()
+            second_size = 0
+            for chunk in bounded_chunks(stream, MAX_PC_MEMBER_BYTES, error):
+                second.update(chunk)
+                if second_size < trimmed_size:
+                    emit(chunk[:trimmed_size - second_size])
+                second_size += len(chunk)
+            if second_size != raw_size or second.digest() != first.digest():
+                raise ValueError("LICENSE changed during streaming")
+        emit(b"\n\n")
+        notices_start = observed
+        with inside(repo, H2_NOTICES).open("rb") as stream:
+            # The notices also belong to the same expanded LICENSE member.
+            add_pc_member(total, observed + os.fstat(stream.fileno()).st_size)
+            member_remaining = MAX_PC_MEMBER_BYTES - observed
+            expanded_remaining = MAX_PC_EXPANDED_BYTES - total - observed
+            if member_remaining <= expanded_remaining:
+                limit, error = member_remaining, "PC expanded member exceeds updater limit"
+            else:
+                limit, error = expanded_remaining, "PC expanded payload exceeds updater limit"
+            for chunk in bounded_chunks(stream, limit, error):
+                emit(chunk)
+        if observed == notices_start:
             raise ValueError("empty H2 third-party notices")
-        data = data.rstrip(b"\r\n")
-        add_pc_member(0, len(data) + 2 + len(notices))
-        return data + b"\n\n" + notices
-    return data
+    else:
+        with path.open("rb") as stream:
+            add_pc_member(total, os.fstat(stream.fileno()).st_size)
+            limit, error = member_budget(total)
+            for chunk in bounded_chunks(stream, limit, error):
+                emit(chunk)
+    return observed, digest.hexdigest()
 
 
-def portable_payload(repo: Path, names: list[str], binaries: dict[str, bytes]):
+def portable_metadata(repo: Path, names: list[str], artifacts, write_member, version: str):
+    # The writer opens exactly one destination member at a time; only
+    # size/hash metadata survives a member's end.
+    version_bytes = version.encode("ascii")
+    version_metadata = len(version_bytes), hashlib.sha256(version_bytes).hexdigest()
     total = 0
     for name in names:
-        data = portable_bytes(repo, name, binaries)
-        total = add_pc_member(total, len(data))
-        yield name, data
-
+        with write_member(name) as write:
+            size, digest = stream_portable_member(repo, name, artifacts, total, write)
+        if name == VERSION_FILE and (size, digest) != version_metadata:
+            raise ValueError("PC release version changed during streaming")
+        total = add_pc_member(total, size)
+        yield name, (size, digest)
 
 def unique_pairs(items):
     result = {}
@@ -159,94 +243,144 @@ def unique_pairs(items):
     return result
 
 
+class PeHeaderProbe:
+    """Capture at most 64 + 136 header bytes from the same streamed payload.
+
+    e_lfanew may point far beyond the first chunk; the bounded fixed header
+    fields and total observed size preserve the existing structural check.
+    """
+    def __init__(self):
+        self.dos = bytearray()
+        self.pe = bytearray()
+        self.offset = None
+        self.observed = 0
+
+    def update(self, chunk: bytes) -> None:
+        start = self.observed
+        self.observed += len(chunk)
+        if start < 64:
+            self.dos.extend(chunk[:64-start])
+            if len(self.dos) == 64 and self.dos[:2] == b"MZ":
+                offset = int.from_bytes(self.dos[60:64], "little")
+                if offset >= 64:
+                    self.offset = offset
+        if self.offset is not None:
+            low = max(start, self.offset)
+            high = min(self.observed, self.offset + 136)
+            if low < high:
+                self.pe.extend(chunk[low-start:high-start])
+
+    def valid(self, name: str) -> bool:
+        offset, data = self.offset, self.pe
+        if offset is None or len(data) < 136 or data[:4] != b"PE\0\0":
+            return False
+        machine = int.from_bytes(data[4:6], "little")
+        sections = int.from_bytes(data[6:8], "little")
+        optional_size = int.from_bytes(data[20:22], "little")
+        characteristics = int.from_bytes(data[22:24], "little")
+        if (machine != 0x8664 or sections == 0 or not characteristics & 0x0002
+                or bool(characteristics & 0x2000) != name.endswith(".dll")):
+            return False
+        if (optional_size < 112 or offset + 24 + optional_size + sections * 40 > self.observed
+                or int.from_bytes(data[24:26], "little") != 0x20b):
+            return False
+        directories = int.from_bytes(data[132:136], "little")
+        return directories <= (optional_size - 112) // 8
+
+
 def valid_x64_pe_headers(data: bytes, name: str) -> bool:
     """Bounded header sanity for the logical payload role, not a loader/signature check."""
-    if len(data) < 64 or data[:2] != b"MZ":
-        return False
-    offset = int.from_bytes(data[60:64], "little")
-    if (offset < 64 or offset + 24 > len(data)
-            or data[offset:offset+4] != b"PE\0\0"):
-        return False
-    coff = offset + 4
-    machine = int.from_bytes(data[coff:coff+2], "little")
-    sections = int.from_bytes(data[coff+2:coff+4], "little")
-    optional_size = int.from_bytes(data[coff+16:coff+18], "little")
-    characteristics = int.from_bytes(data[coff+18:coff+20], "little")
-    if (machine != 0x8664 or sections == 0 or not characteristics & 0x0002
-            or bool(characteristics & 0x2000) != name.endswith(".dll")):
-        return False
-    optional = coff + 20
-    # PE32+ fixed optional header is 112 bytes; each data-directory entry
-    # is 8 bytes and each section header is 40 bytes. Bounds do not validate
-    # section contents, imports, signatures or whether Windows can load it.
-    if (optional_size < 112 or optional + optional_size + sections * 40 > len(data)
-            or int.from_bytes(data[optional:optional+2], "little") != 0x20b):
-        return False
-    directories = int.from_bytes(data[optional+108:optional+112], "little")
-    return directories <= (optional_size - 112) // 8
+    probe = PeHeaderProbe()
+    probe.update(data)
+    return probe.valid(name)
 
 
-def artifact_bytes(manifest_path: Path) -> dict[str, bytes]:
-    manifest_path = manifest_path.resolve(strict=True)
-    # Bound actual bytes, including BOM and whitespace, before parsing or
-    # opening any staged binary. No stat-only size check or second manifest read.
-    with manifest_path.open("rb") as stream:
-        manifest_bytes = stream.read(64 * 1024 + 1)
-    if len(manifest_bytes) > 64 * 1024:
-        raise ValueError("stage manifest too large")
-    raw = json.loads(manifest_bytes.decode("utf-8-sig"),
-                     object_pairs_hook=unique_pairs)
-    if not isinstance(raw, dict) or set(raw) != {"artifacts"} or not isinstance(raw["artifacts"], list):
-        raise ValueError("invalid stage manifest")
-    files: dict[str, bytes] = {}
-    sources: set[str] = set()
-    identities: set[tuple[int, int]] = set()
-    digests: set[str] = set()
-    total = 0
-    for entry in raw["artifacts"]:
-        if not isinstance(entry, dict) or set(entry) != {"path", "file", "sha256"}:
-            raise ValueError("invalid artifact entry")
-        name, file, digest = entry["path"], entry["file"], entry["sha256"]
-        if not isinstance(name, str) or name not in BINARIES or name in files or not isinstance(digest, str) or not re.fullmatch(r"[0-9a-fA-F]{64}", digest):
-            raise ValueError("unknown/duplicate/unhashed binary")
-        source = inside(manifest_path.parent, file)
-        # Portable roles are separate binaries, not aliases of one staged
-        # file. The case-folded resolved path catches spelling aliases, and
-        # the opened file's identity catches hardlinks where the filesystem
-        # reports one. Neither is an atomic pathname/namespace guarantee.
+class ArtifactReader:
+    def __init__(self, manifest_path: Path):
+        self.manifest_path = manifest_path.resolve(strict=True)
+        # Parse one bounded manifest snapshot before opening any staged binary.
+        with self.manifest_path.open("rb") as stream:
+            manifest_bytes = stream.read(64 * 1024 + 1)
+        if len(manifest_bytes) > 64 * 1024:
+            raise ValueError("stage manifest too large")
+        raw = json.loads(manifest_bytes.decode("utf-8-sig"), object_pairs_hook=unique_pairs)
+        if not isinstance(raw, dict) or set(raw) != {"artifacts"} or not isinstance(raw["artifacts"], list):
+            raise ValueError("invalid stage manifest")
+        self.files = {}
+        self.sources: set[str] = set()
+        self.identities: set[tuple[int, int]] = set()
+        self.digests: set[str] = set()
+        for entry in raw["artifacts"]:
+            if not isinstance(entry, dict) or set(entry) != {"path", "file", "sha256"}:
+                raise ValueError("invalid artifact entry")
+            name, file, digest = entry["path"], entry["file"], entry["sha256"]
+            if not isinstance(name, str) or name not in BINARIES or name in self.files or not isinstance(digest, str) or not re.fullmatch(r"[0-9a-fA-F]{64}", digest):
+                raise ValueError("unknown/duplicate/unhashed binary")
+            self.files[name] = relative_name(file), digest.lower()
+        if set(self.files) != BINARIES:
+            raise ValueError("missing staged PC binary")
+
+    def stream_member(self, name: str, total: int, write) -> tuple[int, str]:
+        file, expected = self.files[name]
+        source = inside(self.manifest_path.parent, file)
+        # Preserve separate artifact-role identities. This is not an atomic
+        # pathname/namespace guarantee; the opened bytes themselves are bound
+        # to their expected SHA and to the exact ZIP input stream.
         source_key = str(source.resolve(strict=True)).casefold()
-        if source_key in sources:
+        if source_key in self.sources:
             raise ValueError("duplicate staged artifact source")
+        digest = hashlib.sha256()
+        probe = PeHeaderProbe()
         with source.open("rb") as stream:
             info = os.fstat(stream.fileno())
             identity = (info.st_dev, info.st_ino) if info.st_ino else None
-            if identity is not None and identity in identities:
+            if identity is not None and identity in self.identities:
                 raise ValueError("duplicate staged artifact source")
-            # Reject oversized staging files early and bound the read against
-            # both the individual member and aggregate expanded-byte budget.
             add_pc_member(total, info.st_size)
-            remaining = MAX_PC_EXPANDED_BYTES - total
-            limit = min(MAX_PC_MEMBER_BYTES, remaining)
-            error = ("PC expanded member exceeds updater limit" if MAX_PC_MEMBER_BYTES <= remaining
-                     else "PC expanded payload exceeds updater limit")
-            data = bounded_read(stream, limit, error)
-        total = add_pc_member(total, len(data))
-        actual_digest = hashlib.sha256(data).hexdigest()
-        if not data or actual_digest != digest.lower():
+            limit, error = member_budget(total)
+            for chunk in bounded_chunks(stream, limit, error):
+                digest.update(chunk)
+                probe.update(chunk)
+                write(chunk)
+        size = probe.observed
+        add_pc_member(total, size)
+        actual = digest.hexdigest()
+        if not size or actual != expected:
             raise ValueError("staged artifact SHA-256 mismatch")
-        if not valid_x64_pe_headers(data, name):
+        if not probe.valid(name):
             raise ValueError("staged binary is not a Windows x64 PE")
-        if actual_digest in digests:
+        if actual in self.digests:
             raise ValueError("duplicate staged artifact SHA-256")
-        sources.add(source_key)
+        self.sources.add(source_key)
         if identity is not None:
-            identities.add(identity)
-        digests.add(actual_digest)
-        files[name] = data
-    if set(files) != BINARIES:
-        raise ValueError("missing staged PC binary")
-    return files
+            self.identities.add(identity)
+        self.digests.add(actual)
+        return size, actual
 
+
+def artifact_metadata(manifest_path: Path) -> dict[str, tuple[int, str]]:
+    artifacts = ArtifactReader(manifest_path)
+    total = 0
+    result = {}
+    for name in artifacts.files:
+        size, digest = artifacts.stream_member(name, total, lambda _: None)
+        total = add_pc_member(total, size)
+        result[name] = size, digest
+    return result
+
+
+def artifact_bytes(manifest_path: Path) -> dict[str, bytes]:
+    # Compatibility helper for callers explicitly requesting materialized
+    # bytes. Packaging and verify-only modes use streaming metadata instead.
+    artifacts = ArtifactReader(manifest_path)
+    total = 0
+    files = {}
+    for name in artifacts.files:
+        data = bytearray()
+        size, _ = artifacts.stream_member(name, total, data.extend)
+        total = add_pc_member(total, size)
+        files[name] = bytes(data)
+    return files
 
 def sha256_file(path: Path, *, pc_archive=False) -> str:
     digest = hashlib.sha256()
@@ -481,7 +615,7 @@ def verify_bundle(repo: Path, bundle_manifest: Path, inspect) -> dict:
             or abis != sorted(set(abis))):
         raise ValueError("bundle APK metadata differs from expected source contract")
     pc_path = checked_reference(bundle_manifest.parent, pc, ".json")
-    pc_count = len(artifact_bytes(pc_path))
+    pc_count = len(artifact_metadata(pc_path))
     apk_path = checked_reference(bundle_manifest.parent, apk, ".apk")
     actual = inspect(apk_path)
     if actual != expected:
@@ -493,7 +627,7 @@ def verify_bundle(repo: Path, bundle_manifest: Path, inspect) -> dict:
     require_unchanged_manifest()
     if sha256_file(pc_path) != pc["sha256"].lower():
         raise ValueError("bundle changed during verification")
-    artifact_bytes(pc_path)
+    artifact_metadata(pc_path)
     if sha256_file(pc_path) != pc["sha256"].lower() or sha256_file(apk_path) != apk["sha256"].lower():
         raise ValueError("bundle changed during verification")
     require_unchanged_manifest()
@@ -569,10 +703,8 @@ def verify_existing_pc_archive(repo: Path, stage_manifest: Path, archive: Path,
 
     def payload() -> tuple[str, dict[str, tuple[int, str]]]:
         version, names = version_and_payload(repo)
-        binaries = artifact_bytes(stage_manifest)
-        expected = {}
-        for name, data in portable_payload(repo, names, binaries):
-            expected[name] = (len(data), hashlib.sha256(data).hexdigest())
+        expected = dict(portable_metadata(repo, names, ArtifactReader(stage_manifest),
+                                          lambda _: nullcontext(lambda _: None), version))
         return version, expected
 
     archive = unlinked_file(archive, ".zip")
@@ -615,20 +747,24 @@ def package(repo: Path, stage_manifest: Path, output_dir: Path, tag: str) -> Pat
     dest = output_dir / f"VRFusion_PC_Binaries_{tag}.zip"
     if dest.exists():
         raise FileExistsError("release ZIP already exists")
-    binaries = artifact_bytes(stage_manifest)
+    artifacts = ArtifactReader(stage_manifest)
     fd, temporary = tempfile.mkstemp(prefix=".vrfusion-package-", suffix=".zip", dir=output_dir)
     os.close(fd)
     try:
-        expected: dict[str, tuple[int, str]] = {}
         with zipfile.ZipFile(temporary, "w", compression=zipfile.ZIP_DEFLATED,
                              compresslevel=9, allowZip64=True) as z:
-            for name, data in portable_payload(repo, paths, binaries):
-                expected[name] = (len(data), hashlib.sha256(data).hexdigest())
+            @contextmanager
+            def write_member(name):
                 info = zipfile.ZipInfo(name, (1980, 1, 1, 0, 0, 0))
                 info.create_system = 3
                 info.external_attr = 0o100644 << 16
                 info.compress_type = zipfile.ZIP_DEFLATED
-                z.writestr(info, data, compress_type=zipfile.ZIP_DEFLATED, compresslevel=9)
+                # Explicit ZipInfo uses its own compression level in open(),
+                # matching the former writestr(..., compresslevel=9).
+                info._compresslevel = 9
+                with z.open(info, "w") as member:
+                    yield member.write
+            expected = dict(portable_metadata(repo, paths, artifacts, write_member, version))
         verify_archive_payload(Path(temporary), expected, canonical=True)
         # Same-directory link is atomic and refuses an already existing target.
         os.link(temporary, dest)

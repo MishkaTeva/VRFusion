@@ -158,7 +158,7 @@ class ReleasePackage(unittest.TestCase):
             self.manifest.write_bytes(original+b" ")
             return actual
         try:
-            with mock.patch.object(pc,"artifact_bytes",wraps=pc.artifact_bytes) as artifacts:
+            with mock.patch.object(pc,"artifact_metadata",wraps=pc.artifact_metadata) as artifacts:
                 with self.assertRaisesRegex(ValueError,"bundle changed during verification"):
                     pc.verify_bundle(self.repo,bundle_path,inspect)
                 artifacts.assert_called_once_with(self.manifest.resolve())
@@ -188,7 +188,7 @@ class ReleasePackage(unittest.TestCase):
                     else:
                         bundle_path.write_bytes(original+b" "*(64*1024+1-len(original)))
                     return actual
-                with mock.patch.object(pc,"artifact_bytes",wraps=pc.artifact_bytes) as artifacts:
+                with mock.patch.object(pc,"artifact_metadata",wraps=pc.artifact_metadata) as artifacts:
                     with self.assertRaisesRegex(ValueError,"bundle changed during verification"):
                         pc.verify_bundle(self.repo,bundle_path,inspect)
                     artifacts.assert_called_once_with(self.manifest.resolve())
@@ -203,14 +203,14 @@ class ReleasePackage(unittest.TestCase):
         before={p.name:pc.sha256_file(p) for p in self.stage.iterdir()
                 if p.is_file() and p!=bundle_path}
         calls=[]
-        artifact_bytes=pc.artifact_bytes
+        artifact_metadata=pc.artifact_metadata
         def read_artifacts(path):
             calls.append(path)
-            result=artifact_bytes(path)
+            result=artifact_metadata(path)
             if len(calls)==2:
                 bundle_path.write_bytes(original+b"\n")  # still valid and same references
             return result
-        with mock.patch.object(pc,"artifact_bytes",side_effect=read_artifacts):
+        with mock.patch.object(pc,"artifact_metadata",side_effect=read_artifacts):
             with self.assertRaisesRegex(ValueError,"bundle changed during verification"):
                 pc.verify_bundle(self.repo,bundle_path,lambda path:actual)
         self.assertEqual(calls,[self.manifest.resolve()]*2)
@@ -687,6 +687,194 @@ class ReleasePackage(unittest.TestCase):
                     with self.assertRaises(ValueError):
                         pc.artifact_bytes(self.manifest)
         self.manifest.write_bytes(original)
+
+    def test_streamed_zip_matches_legacy_bytes_across_chunk_boundaries(self):
+        # Construct a valid PE with its DOS offset and fixed PE header both
+        # straddling small chunk boundaries, and a LICENSE with interior-only
+        # CR/LF runs plus a mixed run at EOF. Independently write the exact
+        # old canonical ZIP format and require byte-for-byte identical output.
+        for i, record in enumerate(self.records):
+            previous = synthetic_pe(record["path"])
+            offset = 73 + i * 19
+            moved = bytearray(previous[:64] + b"\0" * (offset - 64) + previous[64:])
+            moved[60:64] = offset.to_bytes(4, "little")
+            data = bytes(moved) + ("streamed " + record["path"]).encode("ascii") * 13
+            (self.stage / record["file"]).write_bytes(data)
+            record["sha256"] = hashlib.sha256(data).hexdigest()
+        license_bytes = b"before" + b"\r\n\r" * 83 + b"after" + b"\n\r\n" * 59
+        notices = b"H2\nfixture\r\nnotices\n" * 11
+        (self.repo / "LICENSE").write_bytes(license_bytes)
+        (self.repo / pc.H2_NOTICES).write_bytes(notices)
+        self.write_manifest()
+        expected = {}
+        binaries = {r["path"]: (self.stage/r["file"]).read_bytes() for r in self.records}
+        for name in sorted(self.paths):
+            data = binaries[name] if name in binaries else (self.repo/name).read_bytes()
+            if name == "LICENSE":
+                data = data.rstrip(b"\r\n") + b"\n\n" + notices
+            expected[name] = data
+        reference = self.out2/"legacy-reference.zip"
+        with zipfile.ZipFile(reference, "w", compression=zipfile.ZIP_DEFLATED,
+                             compresslevel=9, allowZip64=True) as z:
+            for name, data in expected.items():
+                info = zipfile.ZipInfo(name, (1980,1,1,0,0,0))
+                info.create_system = 3
+                info.external_attr = 0o100644 << 16
+                info.compress_type = zipfile.ZIP_DEFLATED
+                z.writestr(info, data, compress_type=zipfile.ZIP_DEFLATED, compresslevel=9)
+        # Every production payload read (but not metadata or independent
+        # archive verification) must have an explicit small chunk request.
+        watched = {self.stage/r["file"] for r in self.records}
+        watched.update(self.repo/n for n in self.paths if n not in pc.BINARIES and n != pc.VERSION_FILE)
+        watched.add(self.repo/pc.H2_NOTICES)
+        watched = {p.resolve() for p in watched}
+        original_open = Path.open
+        reads = []
+        opens = []
+        class GuardedSource:
+            def __init__(self, path, stream):
+                self.path, self.stream = path, stream
+                opens.append(path)
+            def __enter__(self):
+                self.stream.__enter__()
+                return self
+            def __exit__(self, *exc):
+                return self.stream.__exit__(*exc)
+            def __getattr__(self, attr):
+                return getattr(self.stream, attr)
+            def read(self, n=-1):
+                self_test.assertTrue(0 < n <= 17, (self.path.name, n))
+                reads.append((self.path,n))
+                return self.stream.read(n)
+        self_test = self
+        def open_guarded(path, *args, **kwargs):
+            stream = original_open(path,*args,**kwargs)
+            resolved = path.resolve()
+            return GuardedSource(resolved,stream) if resolved in watched else stream
+        apk,actual,bundle,bundle_path=self.bundle_fixture()
+        bundle_path.write_text(json.dumps(bundle),encoding="utf-8")
+        with mock.patch.object(pc,"PC_CHUNK_BYTES",17), \
+                mock.patch.object(Path,"open",open_guarded), \
+                mock.patch.object(pc,"artifact_bytes",side_effect=AssertionError("retained all binaries")), \
+                mock.patch.object(pc,"read_pc_input",side_effect=AssertionError("retained whole member")):
+            archive=self.build()
+            # Every staged binary must be opened only once per package, even
+            # though its digest and distant PE header are validated.
+            for source in watched:
+                self.assertEqual(opens.count(source),1)
+            self.assertGreater(len(reads),100)
+            self.assertEqual(pc.verify_existing_pc_archive(self.repo,self.manifest,archive,
+                              pc.sha256_file(self.manifest),pc.sha256_file(archive))["payload_count"],len(expected))
+            self.assertEqual(pc.verify_bundle(self.repo,bundle_path,lambda _:actual)["pc_x64_count"],len(pc.BINARIES))
+        self.assertEqual(archive.read_bytes(),reference.read_bytes())
+        with zipfile.ZipFile(archive) as z:
+            self.assertEqual({name:z.read(name) for name in z.namelist()},expected)
+
+    def test_bounded_chunk_growth_stops_before_emitting_overflow(self):
+        # fstat is advisory only. Crossing the actual limit after a successful
+        # chunk must not yield the overflow chunk to the ZIP or verifier sink.
+        for returned, expected in (([b"abc",b"d",b""], b"abcd"),([b"abc",b"de"],None)):
+            with self.subTest(returned=returned), mock.patch.object(pc,"PC_CHUNK_BYTES",3):
+                stream=mock.Mock()
+                stream.read.side_effect=returned
+                emitted=[]
+                with mock.patch.object(pc.os,"fstat",return_value=mock.Mock(st_size=1)):
+                    if expected is None:
+                        with self.assertRaisesRegex(ValueError,"expanded member"):
+                            emitted.extend(pc.bounded_chunks(stream,4,"expanded member"))
+                        self.assertEqual(emitted,[b"abc"])
+                    else:
+                        emitted.extend(pc.bounded_chunks(stream,4,"expanded member"))
+                        self.assertEqual(b"".join(emitted),expected)
+                self.assertEqual(stream.read.call_args_list,
+                                 [mock.call(3),mock.call(2)]+([] if expected is None else [mock.call(1)]))
+
+    def test_license_reread_changed_aborts_package(self):
+        license = (self.repo/"LICENSE").resolve()
+        license.write_bytes(b"first\r\nsecond\n")
+        original_open = Path.open
+        class ChangedOnSeek:
+            def __init__(self, stream):
+                self.stream = stream
+                self.rewound = False
+                self.changed = False
+            def __enter__(self):
+                self.stream.__enter__()
+                return self
+            def __exit__(self, *exc):
+                return self.stream.__exit__(*exc)
+            def __getattr__(self, attr):
+                return getattr(self.stream, attr)
+            def seek(self, offset, *rest):
+                self.rewound = True
+                return self.stream.seek(offset,*rest)
+            def read(self, n):
+                data = self.stream.read(n)
+                if self.rewound and data and not self.changed:
+                    self.changed = True
+                    return bytes([data[0] ^ 1]) + data[1:]
+                return data
+        def open_changed(path,*args,**kwargs):
+            stream=original_open(path,*args,**kwargs)
+            return ChangedOnSeek(stream) if path.resolve() == license else stream
+        with mock.patch.object(pc,"PC_CHUNK_BYTES",3),mock.patch.object(Path,"open",open_changed):
+            with self.assertRaisesRegex(ValueError,"LICENSE changed"):
+                self.build()
+        self.assertEqual(list(self.out.iterdir()),[])
+        self.assertEqual(license.read_bytes(),b"first\r\nsecond\n")
+
+    def test_version_changed_after_preflight_never_publishes_or_verifies(self):
+        baseline=self.build()
+        original=self.repo/pc.VERSION_FILE
+        previous=original.read_bytes()
+        different=b"99.0.0" if previous!=b"99.0.0" else b"98.0.0"
+        original_version_and_payload=pc.version_and_payload
+        def changed_after_preflight(repo):
+            snapshot=original_version_and_payload(repo)
+            original.write_bytes(different)
+            return snapshot
+        archive_pin=pc.sha256_file(baseline)
+        manifest_pin=pc.sha256_file(self.manifest)
+        for action in (lambda:self.build(self.out2),
+                       lambda:pc.verify_existing_pc_archive(self.repo,self.manifest,baseline,manifest_pin,archive_pin)):
+            with mock.patch.object(pc,"version_and_payload",side_effect=changed_after_preflight):
+                try:
+                    with self.assertRaisesRegex(ValueError,"PC release version changed"):
+                        action()
+                    self.assertEqual(list(self.out2.iterdir()),[])
+                    self.assertEqual(pc.sha256_file(baseline),archive_pin)
+                    self.assertEqual(original.read_bytes(),different)
+                finally:
+                    original.write_bytes(previous)
+
+    def test_streamed_package_peak_memory_not_aggregate_binary_bytes(self):
+        # Real local files, but synthetic PE bytes only. Fourteen MiB aggregate
+        # staging should not become an in-memory dict in any production mode.
+        import tracemalloc
+        size = 2*1024*1024 + 17
+        for record in self.records:
+            header = synthetic_pe(record["path"]) + record["path"].encode("ascii")
+            with (self.stage/record["file"]).open("wb") as stream:
+                stream.write(header)
+                stream.write(bytes(size-len(header)))
+            record["sha256"]=pc.sha256_file(self.stage/record["file"])
+        self.write_manifest()
+        _,actual,bundle,bundle_path=self.bundle_fixture()
+        bundle_path.write_text(json.dumps(bundle),encoding="utf-8")
+        def measure(action):
+            tracemalloc.start()
+            try:
+                result=action()
+                _,peak=tracemalloc.get_traced_memory()
+            finally:
+                tracemalloc.stop()
+            self.assertLess(peak,8*1024*1024,peak)
+            return result
+        with mock.patch.object(pc,"PC_CHUNK_BYTES",65536):
+            archive=measure(self.build)
+            measure(lambda:pc.verify_existing_pc_archive(self.repo,self.manifest,archive,
+                     pc.sha256_file(self.manifest),pc.sha256_file(archive)))
+            measure(lambda:pc.verify_bundle(self.repo,bundle_path,lambda _:actual))
 
     def test_hash_missing_duplicate_or_unknown_binary_rejected(self):
         original = [dict(x) for x in self.records]

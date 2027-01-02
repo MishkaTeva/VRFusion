@@ -3,7 +3,6 @@
 #include <array>
 #include <chrono>
 #include <type_traits>
-#include <deque>
 #include <optional>
 #include <utility>
 #include <cstddef>
@@ -69,75 +68,111 @@ inline void add_frames(uint64_t& total,uint64_t frames,bool& exact) noexcept {
 }
 class Queue {
     static constexpr size_t limit=queue_frames*stereo_frame_bytes;
-    struct Entry {Bytes bytes;std::chrono::steady_clock::time_point queued;};
-    std::deque<Entry> q_;
-    size_t offset_=0,bytes_=0;
+    static_assert(max_payload<=limit && max_payload<=UINT16_MAX);
+    using Time=std::chrono::steady_clock::time_point;
+    // One descriptor per minimum-size entry; capacity still depends on
+    // frames, not packets. A wrapped write also copies its prefix to the
+    // start of the ring. At most one live entry crosses the boundary, so
+    // its original bytes remain contiguous in the extension until read.
+    struct Entry {Time queued;uint16_t bytes;};
+    std::array<uint8_t,limit+max_payload> pcm_{};
+    std::array<Entry,queue_frames> entries_{};
+    size_t read_=0,entry_=0,count_=0,bytes_=0;
     FrameLedger totals_;
+    void advance(size_t bytes) noexcept {
+        read_=(read_+bytes)%limit;
+        bytes_-=bytes;
+        auto& e=entries_[entry_];
+        e.bytes=static_cast<uint16_t>(e.bytes-bytes);
+        if(!e.bytes){entry_=(entry_+1)%queue_frames;--count_;}
+    }
+    void drop_front(uint64_t& reason) noexcept {
+        const auto n=entries_[entry_].bytes;
+        detail::add_frames(reason,n/stereo_frame_bytes,totals_.exact);
+        advance(n);
+        detail::add_frames(dropped,1,totals_.exact); // entries, not frames
+    }
+    template<class Fill>
+    void push_frames(size_t frames,Time queued,Fill&& fill){
+        if(!frames||frames>max_frames)throw std::runtime_error("invalid bounded stereo queue sample");
+        const auto n=frames*stereo_frame_bytes;
+        while(bytes_+n>limit)drop_front(totals_.overflow);
+        const auto at=(read_+bytes_)%limit;
+        fill(pcm_.data()+at);
+        if(at+n>limit)std::memcpy(pcm_.data(),pcm_.data()+limit,at+n-limit);
+        entries_[(entry_+count_)%queue_frames]={queued,static_cast<uint16_t>(n)};
+        ++count_;bytes_+=n;
+        detail::add_frames(totals_.accepted,frames,totals_.exact);
+    }
 public:
     uint64_t dropped=0;
     FrameLedger frame_ledger()const noexcept {
         auto result=totals_;result.depth=pending_frames();return result;
     }
-    void push(Bytes b,std::chrono::steady_clock::time_point queued=std::chrono::steady_clock::now()) {
+    // The source is not owned by the queue and must not alias queue storage.
+    // WASAPI/decoded PCM can enter directly, with no intermediate vector.
+    void push_stereo(const uint8_t* source,size_t frames,Time queued){
+        if(!source)throw std::runtime_error("missing stereo queue sample");
+        push_frames(frames,queued,[&](uint8_t* out){std::memcpy(out,source,frames*stereo_frame_bytes);});
+    }
+    void push_mono(const uint8_t* source,size_t frames,Time queued){
+        if(!source)throw std::runtime_error("missing mono queue sample");
+        push_frames(frames,queued,[&](uint8_t* out){
+            // VRA1 PCM16LE. Preserve both bytes; no alignment assumption.
+            for(size_t i=0;i<frames;++i){out[4*i]=source[2*i];out[4*i+1]=source[2*i+1];
+                out[4*i+2]=source[2*i];out[4*i+3]=source[2*i+1];}
+        });
+    }
+    void push_silence(size_t frames,Time queued){
+        push_frames(frames,queued,[&](uint8_t* out){std::memset(out,0,frames*stereo_frame_bytes);});
+    }
+    void push(const Bytes& b,Time queued=std::chrono::steady_clock::now()) {
         if(b.empty()||b.size()>max_payload||b.size()%stereo_frame_bytes)
             throw std::runtime_error("invalid bounded stereo queue sample");
-        while(bytes_+b.size()>limit) {
-            const auto remaining=q_.front().bytes.size()-offset_;
-            detail::add_frames(totals_.overflow,remaining/stereo_frame_bytes,totals_.exact);
-            bytes_-=remaining;
-            q_.pop_front();offset_=0;
-            detail::add_frames(dropped,1,totals_.exact); // entries, not frames
-        }
-        const auto size=b.size();
-        q_.push_back({std::move(b),queued});bytes_+=size;
-        detail::add_frames(totals_.accepted,size/stereo_frame_bytes,totals_.exact);
+        push_stereo(b.data(),b.size()/stereo_frame_bytes,queued);
     }
     // Only the remaining portion of a partially rendered entry expires.
     // Do not touch the sequence or already serialized/in-flight TCP packet.
-    size_t discard_expired(std::chrono::steady_clock::time_point now){
+    size_t discard_expired(Time now) noexcept {
         size_t expired=0;
-        while(!q_.empty()&&!local_audio_fresh(q_.front().queued,now)){
-            const auto remaining=q_.front().bytes.size()-offset_;
-            const auto frames=remaining/stereo_frame_bytes;
-            expired+=frames;bytes_-=remaining;q_.pop_front();offset_=0;
-            detail::add_frames(totals_.expired,frames,totals_.exact);
-            detail::add_frames(dropped,1,totals_.exact);
+        while(!empty()&&!local_audio_fresh(entries_[entry_].queued,now)){
+            expired+=entries_[entry_].bytes/stereo_frame_bytes;
+            drop_front(totals_.expired);
         }
         return expired;
     }
-    bool empty()const{return q_.empty();}
-    size_t pending_frames()const{return bytes_/stereo_frame_bytes;}
+    bool empty()const noexcept{return count_==0;}
+    size_t pending_frames()const noexcept{return bytes_/stereo_frame_bytes;}
     // A non-owning front reservation, valid until the caller mutates this
     // single-threaded queue. Preparing wire bytes does not consume PCM.
-    struct Front {
-        const uint8_t* data;
-        size_t bytes;
-        std::chrono::steady_clock::time_point queued;
-    };
+    struct Front {const uint8_t* data;size_t bytes;Time queued;};
     std::optional<Front> front()const noexcept{
-        if(q_.empty())return std::nullopt;
-        const auto& entry=q_.front();
-        return Front{entry.bytes.data()+offset_,entry.bytes.size()-offset_,entry.queued};
+        if(empty())return std::nullopt;
+        const auto& e=entries_[entry_];
+        return Front{pcm_.data()+read_,e.bytes,e.queued};
     }
-    void clear(){
+    void clear() noexcept {
         detail::add_frames(totals_.cleared,pending_frames(),totals_.exact);
-        q_.clear();offset_=0;bytes_=0;
+        read_=entry_=count_=bytes_=0;
+    }
+    // Wire commit has no allocation or redundant copy of the consumed entry.
+    void consume_front() noexcept {
+        if(empty())return;
+        const auto n=entries_[entry_].bytes;
+        detail::add_frames(totals_.consumed,n/stereo_frame_bytes,totals_.exact);
+        advance(n);
     }
     Bytes pop(){
-        if(q_.empty())return {};
-        auto b=std::move(q_.front().bytes);q_.pop_front();
-        bytes_-=b.size()-offset_;
-        if(offset_){b.erase(b.begin(),b.begin()+static_cast<std::ptrdiff_t>(offset_));offset_=0;}
-        detail::add_frames(totals_.consumed,b.size()/stereo_frame_bytes,totals_.exact);
-        return b;
+        const auto f=front();
+        if(!f)return {};
+        Bytes b(f->data,f->data+f->bytes);consume_front();return b;
     }
     size_t read(uint8_t* out,size_t n){
         if(n%stereo_frame_bytes)throw std::runtime_error("unaligned stereo queue read");
         size_t used=0;
-        while(used<n&&!q_.empty()){
-            auto& b=q_.front().bytes;size_t k=(std::min)(n-used,b.size()-offset_);
-            std::memcpy(out+used,b.data()+offset_,k);used+=k;offset_+=k;bytes_-=k;
-            if(offset_==b.size()){q_.pop_front();offset_=0;}
+        while(used<n&&!empty()){
+            const size_t k=(std::min)(n-used,static_cast<size_t>(entries_[entry_].bytes));
+            std::memcpy(out+used,pcm_.data()+read_,k);used+=k;advance(k);
         }
         detail::add_frames(totals_.consumed,used/stereo_frame_bytes,totals_.exact);
         return used;
@@ -208,12 +243,29 @@ inline Header decode(const uint8_t* b){
     if(!valid(h)) throw std::runtime_error("invalid inbound VRA1 header");
     return h;
 }
-inline std::vector<uint8_t> packet(const Header& h,const uint8_t* samples=nullptr){
-    auto wire=encode(h);
-    std::vector<uint8_t> out(wire.begin(),wire.end());
-    const size_t n=payload_size(h);
-    if(n){if(!samples)throw std::runtime_error("missing PCM");out.insert(out.end(),samples,samples+n);}
-    return out;
+// A CONTROL or maximum PCM packet needs exactly one bounded wire buffer.
+// Keep the same bytes across a partial first write without heap allocation.
+class WirePacket {
+    std::array<uint8_t,header_bytes+max_payload> bytes_{};
+    size_t used_=0;
+public:
+    void assign(const Header& h,const uint8_t* samples=nullptr){
+        const auto head=encode(h);
+        const size_t n=payload_size(h);
+        if(n&&!samples)throw std::runtime_error("missing PCM");
+        std::memcpy(bytes_.data(),head.data(),head.size());
+        if(n)std::memcpy(bytes_.data()+header_bytes,samples,n);
+        used_=header_bytes+n;
+    }
+    const uint8_t* data() const noexcept {return bytes_.data();}
+    const uint8_t* begin() const noexcept {return data();}
+    const uint8_t* end() const noexcept {return data()+used_;}
+    size_t size() const noexcept {return used_;}
+    bool empty() const noexcept {return !used_;}
+    void clear() noexcept {used_=0;}
+};
+inline Bytes packet(const Header& h,const uint8_t* samples=nullptr){
+    WirePacket wire;wire.assign(h,samples);return Bytes(wire.begin(),wire.end());
 }
 inline bool valid_token(const std::string& token){
     if(token.size()!=32)return false;
@@ -274,8 +326,8 @@ inline bool wire_write_current(std::chrono::steady_clock::time_point started,
 // One attempt on CONTROL or a previously committed PLAYBACK suffix.
 // False retires the bridge. Only a true result with sent==wire.size()
 // allows the caller to publish a completed packet.
-template<class CurrentClock,class Writer>
-bool write_pending_wire(const Bytes& wire,size_t& sent,std::chrono::steady_clock::time_point started,
+template<class Wire,class CurrentClock,class Writer>
+bool write_pending_wire(const Wire& wire,size_t& sent,std::chrono::steady_clock::time_point started,
                         CurrentClock&& current_clock,Writer&& writer){
     if(sent>=wire.size())throw std::runtime_error("invalid audio write offset");
     const auto admitted=current_clock();
@@ -291,7 +343,7 @@ struct FirstPlaybackWrite {
     State state=State::Empty;
     // Only Partial carries already-serialized bytes which must be continued
     // exactly, never re-created or skipped. sent is actual accepted bytes.
-    Bytes wire{};
+    WirePacket wire{};
     size_t sent=0;
     uint16_t frames=0;
     std::chrono::steady_clock::time_point admitted{};
@@ -314,7 +366,7 @@ FirstPlaybackWrite write_first_playback(Queue& queue,Sequence& outgoing,CurrentC
     if(!front)return {};
     const auto frames=static_cast<uint16_t>(front->bytes/stereo_frame_bytes);
     const auto number=outgoing.next();
-    Bytes wire=packet({Kind::Playback,2,frames,number},front->data);
+    WirePacket wire;wire.assign({Kind::Playback,2,frames,number},front->data);
     // Serialization and a clock/owner check can consume the local age
     // budget. Until the first accepted TCP byte it is safe to discard.
     const auto admitted=current_clock();
@@ -339,7 +391,7 @@ FirstPlaybackWrite write_first_playback(Queue& queue,Sequence& outgoing,CurrentC
     // Sequence/ledger commit only after TCP accepted at least one byte.
     // Already-entered bytes cannot be recalled, even if a later deadline
     // expires. The bridge owns this exact serialized suffix from here on.
-    (void)queue.pop();outgoing.accept(number);
+    queue.consume_front();outgoing.accept(number);
     if(!wire_write_current(*admitted,*admitted,current_clock()))return {FirstPlaybackWrite::State::Retired};
     if(sent==wire.size())return {FirstPlaybackWrite::State::Complete,{},sent,frames,*admitted};
     return {FirstPlaybackWrite::State::Partial,std::move(wire),sent,frames,*admitted};

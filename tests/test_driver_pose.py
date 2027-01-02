@@ -88,6 +88,8 @@ fixture = r'''
 #include "kinect_smoothing.h"
 #include "kinect_body_selection.h"
 #include "pose_math.h"
+#include "throw_velocity_history.h"
+static std::atomic<bool> g_optInThrowVelocity{false};
 #include "input_publish_retry.h"
 #include "pad_route.h"
 using vr::VRInputError_None;
@@ -1247,6 +1249,14 @@ struct XINPUT_STATE {
 struct FakePadController {
     std::atomic<bool> m_activated{true};
     std::atomic<uint32_t> m_deviceId{1};
+    int gripPressedEdges=0, gripReleasedEdges=0, throwHistoryResets=0;
+    uint64_t lastGripEdgeMs=0;
+    void ResetThrowHistory(){ ++throwHistoryResets; }
+    void HandleGripEdge(bool pressed, bool released, uint64_t nowMs){
+        if(pressed) ++gripPressedEdges;
+        if(released) ++gripReleasedEdges;
+        lastGripEdgeMs=nowMs;
+    }
 ''' + pad_members + pad_input + r'''
     bool IsActivated() const { return m_activated; }
     explicit FakePadController(VRInputComponentHandle_t base) {
@@ -2231,6 +2241,28 @@ static void testTrackerAcceptance() {
         assert(role.m_interp.currQuat.y==1&&role.m_interp.prevQuat.y==1&&role.m_interp.outlierFrames==0);
         role.InvalidateOffsetPose();assert(role.m_leg.Phase(t+66)==KinectLegPhase::Missing);
     }
+    // Measured leg receipts must reject stale, duplicate, and regressing timestamps
+    // identically to waist/chest/elbows (never extend xyzStrict 150ms freshness).
+    {
+        FixtureTrackerUpdates receipt;
+        at(400);receipt.UpdateMeasuredLeg(400,true,0,0,0,identity,false,true);
+        assert(receipt.m_xyzLastMeasured==400 && receipt.m_interp.currPos[0]==0);
+        // Duplicate timestamp must be rejected.
+        at(450);receipt.UpdateMeasuredLeg(400,true,0.1f,0,0,identity,false,true);
+        assert(receipt.m_xyzLastMeasured==400 && receipt.m_interp.currPos[0]==0);
+        // Regressing timestamp (including loss frame) must not overwrite newer state.
+        at(450);receipt.UpdateMeasuredLeg(399,false,0,0,0,identity,false,true);
+        assert(receipt.m_xyzLastMeasured==400 && receipt.m_leg.Phase(450)==KinectLegPhase::Held);
+        // Stale timestamp (>150ms old for xyzStrict) must be rejected without refreshing.
+        at(560);receipt.UpdateMeasuredLeg(401,true,0.2f,0,0,identity,false,true);
+        assert(receipt.m_xyzLastMeasured==400 && receipt.m_interp.currPos[0]==0);
+        // Strictly newer fresh receipt succeeds.
+        at(560);receipt.UpdateMeasuredLeg(560,true,0.2f,0,0,identity,false,true);
+        assert(receipt.m_xyzLastMeasured==560 && receipt.m_interp.currPos[0]==0.2f);
+        // Future clock timestamp must be rejected.
+        at(580);receipt.UpdateMeasuredLeg(600,true,0.3f,0,0,identity,false,true);
+        assert(receipt.m_xyzLastMeasured==560 && receipt.m_interp.currPos[0]==0.2f);
+    }
 }
 static vrfusion::FbtPoint3 RotateFixture(vr::HmdQuaternion_t q,vrfusion::FbtPoint3 v) {
     using namespace vrfusion;
@@ -2245,6 +2277,18 @@ static double QuatDeltaDeg(vr::HmdQuaternion_t a,vr::HmdQuaternion_t b) {
 struct FixtureController {
     std::mutex m_mutex;
     FixturePoseInterpolator m_interp;
+    static constexpr uint64_t kReleaseHoldMs = 60;
+    vrfusion_fbt::ThrowVelocityHistory m_throwHistory;
+    uint64_t m_throwEpoch = 1;
+    bool m_hasReleaseHold = false;
+    vrfusion_fbt::VelVec3d m_releaseVel{};
+    uint64_t m_releaseAtMs = 0;
+    uint64_t m_releaseEpoch = 0;
+    bool m_throwHasBaseline = false;
+    uint64_t m_throwPrevSampleMs = 0;
+    uint64_t m_throwLastSeenSampleMs = 0;
+    float m_throwPrevPos[3] = {0.0f, 0.0f, 0.0f};
+    decltype(m_interp.tCurr) m_throwPrevAt{};
 ''' + controller_updates + r'''
 };
 static void testSdkSmoothingRebase() {
@@ -2745,6 +2789,224 @@ static void testSdkSmoothingMode() {
     d = rawStartup.Observe(std::numeric_limits<float>::infinity());
     assert(d.enabled && !d.modeChanged && near(d.amount, 0.35f));
 }
+static void testThrowVelocityController() {
+    const auto savedTick = fixtureTickMs;
+    const auto savedClock = FixtureClock::value;
+    const bool savedOptIn = g_optInThrowVelocity.load();
+    const auto at=[](uint64_t t){fixtureTickMs=t;FixtureClock::value=FixtureClock::time_point{}+std::chrono::milliseconds(t);};
+    auto readPose=[](FixtureController& c, uint64_t nowMs){
+        vr::DriverPose_t pose{};
+        std::lock_guard<std::mutex> lk(c.m_mutex);
+        c.m_interp.FillPose(pose);
+        c.ApplyReleaseHoldLocked(pose, nowMs);
+        return pose;
+    };
+    // Default OFF never alters FillPose velocity even on grip release.
+    {
+        g_optInThrowVelocity = false;
+        FixtureController c;
+        at(1000); c.UpdatePose(0.0f, 1.0f, 0.0f, 1, 0, 0, 0, false, 1000);
+        at(1033); c.UpdatePose(0.066f, 1.0f, 0.0f, 1, 0, 0, 0, false, 1033);
+        at(1066); c.UpdatePose(0.132f, 1.0f, 0.0f, 1, 0, 0, 0, false, 1066);
+        assert(c.m_throwHistory.Size() == 0);
+        at(1126); c.HandleGripEdge(false, true, 1126);
+        assert(readPose(c, 1126).vecVelocity[0] == 0.0);
+    }
+    // Opt-in ON bridges 45..100ms release gap with recency-weighted measured velocity, then expires at 60ms.
+    {
+        g_optInThrowVelocity = true;
+        FixtureController c;
+        at(2000); c.UpdatePose(0.000f, 1.0f, 0.0f, 1, 0, 0, 0, false, 2000);
+        at(2033); c.UpdatePose(0.066f, 1.0f, 0.0f, 1, 0, 0, 0, false, 2033);
+        at(2066); c.UpdatePose(0.132f, 1.0f, 0.0f, 1, 0, 0, 0, false, 2066);
+        // Benign sub-12ms burst does not wipe history.
+        at(2070); c.UpdatePose(0.135f, 1.0f, 0.0f, 1, 0, 0, 0, false, 2070);
+        assert(c.m_throwHistory.Size() >= 2);
+        // At 2126 (60ms after 2066), FillPose alone zeros velocity, while release hold preserves it.
+        at(2126);
+        vr::DriverPose_t raw{};
+        c.m_interp.FillPose(raw);
+        assert(raw.vecVelocity[0] == 0.0);
+        c.HandleGripEdge(false, true, 2126);
+        const auto held = readPose(c, 2126);
+        assert(held.vecVelocity[0] > 0.5 && held.vecVelocity[0] <= 2.5);
+        assert(readPose(c, 2185).vecVelocity[0] == held.vecVelocity[0]); // 59ms valid
+        assert(readPose(c, 2186).vecVelocity[0] == 0.0);                  // 60ms expired
+        // Clock rollback clears hold immediately.
+        c.HandleGripEdge(false, true, 2126);
+        assert(readPose(c, 2125).vecVelocity[0] == 0.0);
+    }
+    // Fail-closed on inferred, outlier spike, sampleMs==0, re-grab, epoch resets, and opt-in toggle off.
+    {
+        g_optInThrowVelocity = true;
+        FixtureController c;
+        at(3000); c.UpdatePose(0.000f, 1.0f, 0.0f, 1, 0, 0, 0, false, 3000);
+        at(3033); c.UpdatePose(0.066f, 1.0f, 0.0f, 1, 0, 0, 0, false, 3033);
+        at(3066); c.UpdatePose(0.132f, 1.0f, 0.0f, 1, 0, 0, 0, false, 3066);
+        c.HandleGripEdge(false, true, 3066);
+        assert(c.m_hasReleaseHold);
+        // Single inferred frame clears history & hold.
+        at(3099); c.UpdatePose(0.198f, 1.0f, 0.0f, 1, 0, 0, 0, true, 3099);
+        assert(c.m_throwHistory.Size() == 0 && !c.m_hasReleaseHold);
+        // Re-seed and confirm re-grab clears hold.
+        at(3132); c.UpdatePose(0.264f, 1.0f, 0.0f, 1, 0, 0, 0, false, 3132);
+        at(3165); c.UpdatePose(0.330f, 1.0f, 0.0f, 1, 0, 0, 0, false, 3165);
+        at(3198); c.UpdatePose(0.396f, 1.0f, 0.0f, 1, 0, 0, 0, false, 3198);
+        c.HandleGripEdge(false, true, 3198);
+        assert(c.m_hasReleaseHold);
+        c.HandleGripEdge(true, false, 3205);
+        assert(!c.m_hasReleaseHold);
+        // sampleMs == 0 clears history cleanly.
+        at(3231); c.UpdatePose(0.462f, 1.0f, 0.0f, 1, 0, 0, 0, false, 0);
+        assert(c.m_throwHistory.Size() == 0);
+        // Toggle off clears active hold.
+        at(3264); c.UpdatePose(0.528f, 1.0f, 0.0f, 1, 0, 0, 0, false, 3264);
+        at(3297); c.UpdatePose(0.594f, 1.0f, 0.0f, 1, 0, 0, 0, false, 3297);
+        c.HandleGripEdge(false, true, 3297);
+        assert(c.m_hasReleaseHold);
+        g_optInThrowVelocity = false;
+        at(3298);
+        vr::DriverPose_t rawOff{};
+        c.m_interp.FillPose(rawOff);
+        assert(readPose(c, 3298).vecVelocity[0] == rawOff.vecVelocity[0] && !c.m_hasReleaseHold && c.m_throwHistory.Size() == 0);
+        at(3357);
+        assert(readPose(c, 3357).vecVelocity[0] == 0.0);
+        // Reset methods bump epoch and drop history.
+        g_optInThrowVelocity = true;
+        at(3400); c.UpdatePose(0.0f, 1.0f, 0.0f, 1, 0, 0, 0, false, 3400);
+        at(3433); c.UpdatePose(0.066f, 1.0f, 0.0f, 1, 0, 0, 0, false, 3433);
+        const uint64_t e0 = c.m_throwEpoch;
+        c.HoldPoseZeroVel(); assert(c.m_throwEpoch != e0 && c.m_throwHistory.Size() == 0);
+        const uint64_t e1 = c.m_throwEpoch;
+        c.RebaseSmoothingMode(); assert(c.m_throwEpoch != e1);
+        const uint64_t e2 = c.m_throwEpoch;
+        c.InvalidatePoseBaseline(); assert(c.m_throwEpoch != e2);
+        const uint64_t e3 = c.m_throwEpoch;
+        c.ResetPose(0, 1, 0, 1, 0, 0, 0); assert(c.m_throwEpoch != e3);
+        const uint64_t e4 = c.m_throwEpoch;
+        c.ResetThrowHistory(); assert(c.m_throwEpoch != e4);
+        // HIGH #1a: inferred spike -> stationary measured (<=250ms) must not inject cross-gap or EMA-leaked velocity.
+        {
+            FixtureController cInf;
+            at(4000); cInf.UpdatePose(0.000f, 1.0f, 0.0f, 1, 0, 0, 0, false, 4000);
+            at(4033); cInf.UpdatePose(0.066f, 1.0f, 0.0f, 1, 0, 0, 0, false, 4033);
+            at(4066); cInf.UpdatePose(0.132f, 1.0f, 0.0f, 1, 0, 0, 0, false, 4066);
+            at(4099); cInf.UpdatePose(0.350f, 1.0f, 0.0f, 1, 0, 0, 0, true, 4099);
+            assert(cInf.m_throwHistory.Size() == 0 && !cInf.m_hasReleaseHold);
+            at(4132); cInf.UpdatePose(0.132f, 1.0f, 0.0f, 1, 0, 0, 0, false, 4132);
+            assert(cInf.m_throwHistory.Size() == 0);
+            cInf.HandleGripEdge(false, true, 4132);
+            assert(!cInf.m_hasReleaseHold);
+            at(4165); cInf.UpdatePose(0.132f, 1.0f, 0.0f, 1, 0, 0, 0, false, 4165);
+            cInf.HandleGripEdge(false, true, 4165);
+            assert(cInf.m_hasReleaseHold && std::fabs(readPose(cInf, 4165).vecVelocity[0]) < 1e-4);
+        }
+        // HIGH #1b: HoldPoseZeroVel() -> measured (<=250ms) re-seeds baseline without cross-gap velocity.
+        {
+            FixtureController cHold;
+            at(4300); cHold.UpdatePose(0.000f, 1.0f, 0.0f, 1, 0, 0, 0, false, 4300);
+            at(4333); cHold.UpdatePose(0.066f, 1.0f, 0.0f, 1, 0, 0, 0, false, 4333);
+            cHold.HoldPoseZeroVel();
+            at(4366); cHold.UpdatePose(0.198f, 1.0f, 0.0f, 1, 0, 0, 0, false, 4366);
+            assert(cHold.m_throwHistory.Size() == 0);
+            cHold.HandleGripEdge(false, true, 4366);
+            assert(!cHold.m_hasReleaseHold);
+            at(4399); cHold.UpdatePose(0.198f, 1.0f, 0.0f, 1, 0, 0, 0, false, 4399);
+            cHold.HandleGripEdge(false, true, 4399);
+            assert(cHold.m_hasReleaseHold && std::fabs(readPose(cHold, 4399).vecVelocity[0]) < 1e-4);
+        }
+        // HIGH #1c: sampleMs == 0 (!guardRoomStable) -> measured (<=250ms) re-seeds baseline cleanly.
+        {
+            FixtureController cUnst;
+            at(4500); cUnst.UpdatePose(0.000f, 1.0f, 0.0f, 1, 0, 0, 0, false, 4500);
+            at(4533); cUnst.UpdatePose(0.066f, 1.0f, 0.0f, 1, 0, 0, 0, false, 4533);
+            at(4566); cUnst.UpdatePose(0.250f, 1.0f, 0.0f, 1, 0, 0, 0, false, 0);
+            assert(cUnst.m_throwHistory.Size() == 0);
+            at(4599); cUnst.UpdatePose(0.066f, 1.0f, 0.0f, 1, 0, 0, 0, false, 4599);
+            assert(cUnst.m_throwHistory.Size() == 0);
+            at(4632); cUnst.UpdatePose(0.066f, 1.0f, 0.0f, 1, 0, 0, 0, false, 4632);
+            cUnst.HandleGripEdge(false, true, 4632);
+            assert(cUnst.m_hasReleaseHold && std::fabs(readPose(cUnst, 4632).vecVelocity[0]) < 1e-4);
+        }
+        // LOW #4a: regressing sampleMs during benign sub-12ms burst faults history instead of bypassing.
+        {
+            FixtureController cBack;
+            at(4700); cBack.UpdatePose(0.000f, 1.0f, 0.0f, 1, 0, 0, 0, false, 4700);
+            at(4733); cBack.UpdatePose(0.066f, 1.0f, 0.0f, 1, 0, 0, 0, false, 4733);
+            at(4766); cBack.UpdatePose(0.132f, 1.0f, 0.0f, 1, 0, 0, 0, false, 4766);
+            assert(cBack.m_throwHistory.Size() == 2);
+            at(4770); cBack.UpdatePose(0.135f, 1.0f, 0.0f, 1, 0, 0, 0, false, 4760);
+            assert(cBack.m_throwHistory.Size() == 0);
+            cBack.HandleGripEdge(false, true, 4770);
+            assert(!cBack.m_hasReleaseHold);
+        }
+        g_optInThrowVelocity = false;
+    }
+    fixtureTickMs = savedTick;
+    FixtureClock::value = savedClock;
+    g_optInThrowVelocity = savedOptIn;
+}
+static void testPadGripReleaseEdges() {
+    const auto savedInput = testInput;
+    const auto savedTick = fixtureTickMs;
+    const bool savedOptIn = g_optInThrowVelocity.load();
+    testInput = {};
+    g_optInThrowVelocity = true;
+    FakePadController ctrl(1);
+    PadMapping map{}; map.version = 1;
+    XINPUT_STATE held{}, released{};
+    held.dwPacketNumber = 1; held.Gamepad.wButtons = 0xffff; held.Gamepad.bLeftTrigger = held.Gamepad.bRightTrigger = 255;
+    released.dwPacketNumber = 2; released.Gamepad.wButtons = 0;
+    // Initial press is not a release.
+    fixtureTickMs = 100;
+    assert(ctrl.UpdateFromXInput(held, map, true, 0));
+    assert(ctrl.gripPressedEdges == 1 && ctrl.gripReleasedEdges == 0);
+    // Same slot, same map, true -> false emits release edge.
+    fixtureTickMs = 133;
+    assert(ctrl.UpdateFromXInput(released, map, true, 0));
+    assert(ctrl.gripReleasedEdges == 1);
+    // Re-hold and disconnect (slot = -1): must NOT emit release edge, MUST reset active hold/history.
+    fixtureTickMs = 166; held.dwPacketNumber = 3;
+    const int rBeforeDisc = ctrl.throwHistoryResets;
+    assert(ctrl.UpdateFromXInput(held, map, true, 0));
+    fixtureTickMs = 199;
+    assert(ctrl.UpdateFromXInput(released, map, true, -1, true));
+    assert(ctrl.gripReleasedEdges == 1 && ctrl.throwHistoryResets > rBeforeDisc);
+    // Re-hold on slot 0, then swap to slot 1 released: must NOT emit release edge, MUST reset.
+    fixtureTickMs = 232; held.dwPacketNumber = 4;
+    assert(ctrl.UpdateFromXInput(held, map, true, 0));
+    const int rBeforeSwap = ctrl.throwHistoryResets;
+    fixtureTickMs = 265; released.dwPacketNumber = 5;
+    assert(ctrl.UpdateFromXInput(released, map, true, 1));
+    assert(ctrl.gripReleasedEdges == 1 && ctrl.throwHistoryResets > rBeforeSwap);
+    // Re-hold on slot 1, then remap version change while releasing: must NOT emit release edge, MUST reset.
+    fixtureTickMs = 298; held.dwPacketNumber = 6;
+    assert(ctrl.UpdateFromXInput(held, map, true, 1));
+    const int rBeforeRemap = ctrl.throwHistoryResets;
+    fixtureTickMs = 331; map.version = 2; released.dwPacketNumber = 7;
+    assert(ctrl.UpdateFromXInput(released, map, true, 1));
+    assert(ctrl.gripReleasedEdges == 1 && ctrl.throwHistoryResets > rBeforeRemap);
+    // Failed OpenVR publish on grip release must NOT arm release hold and MUST reset.
+    fixtureTickMs = 450; held.dwPacketNumber = 8;
+    assert(ctrl.UpdateFromXInput(held, map, true, 1));
+    const int rBeforeFail = ctrl.throwHistoryResets;
+    const int gBeforeFail = ctrl.gripReleasedEdges;
+    testInput.failHandle = ctrl.m_grip; testInput.failCode = vr::VRInputError_IPCError;
+    fixtureTickMs = 483; released.dwPacketNumber = 9;
+    assert(!ctrl.UpdateFromXInput(released, map, true, 1));
+    testInput.failHandle = 0;
+    assert(ctrl.gripReleasedEdges == gBeforeFail && ctrl.throwHistoryResets > rBeforeFail);
+    // Missing VRDriverInput() must reset active hold/history.
+    const bool savedAvail = testInputAvailable;
+    const int rBeforeNull = ctrl.throwHistoryResets;
+    testInputAvailable = false;
+    assert(!ctrl.UpdateFromXInput(released, map, true, 1));
+    testInputAvailable = savedAvail;
+    assert(ctrl.throwHistoryResets > rBeforeNull);
+    g_optInThrowVelocity = savedOptIn;
+    fixtureTickMs = savedTick;
+    testInput = savedInput;
+}
 int main() {
     testCaptureDeviceLossRetirement();
     testNativeInitDeviceLossEvidence();
@@ -2759,6 +3021,8 @@ int main() {
     testPose(); testFlip(); testMirrorFacingAndHypot(); testFacingNeedsFreshImu(); testYaw(); testYawEpoch(); testNeutralYawClickQuality(); testNeutralYawOneShot();
     testPhoneSceneRate(); testPhoneCaptureAge(); testPresenceEntry(); testPresencePublicationRetry(); testPhoneStandby(); testPhoneActivityAndHeadTranslation(); testMeasuredKinectLeg(); testForwardUpPoleContinuity(); testTrustedParallelPole(); testControllerFlipMissing(); testPoseValidation(); testPoseOutlierConsistency(); testTrackerAcceptance(); testNonLegExplicitHoldExpiry(); testNonLegReceiptAndIndependentExpiry(); testBaseStationSelectionValidity();
     testPadInputSourceChanges(); testPadMappingSnapshot(); testKinectTiltMailbox(); testSynchronizedTimerAndWorkerRestart(); testMirrorReadinessAndVsyncFallback(); testVirtualVsyncTiming(); testDisplayLeaseDispatch();
+    testThrowVelocityController();
+    testPadGripReleaseEdges();
 }
 '''
 
@@ -2945,10 +3209,12 @@ enum TrackingState { NUI_SKELETON_POSITION_NOT_TRACKED, NUI_SKELETON_POSITION_IN
 struct Rot { double w=1,x=0,y=0,z=0; };
 struct Call {
     float x=0,y=0,z=0;bool inferred=false;int updates=0,holds=0,resets=0;
-    void UpdatePose(float a,float b,float c,float,float,float,float,bool i){x=a;y=b;z=c;inferred=i;++updates;}
+    void UpdatePose(float a,float b,float c,float,float,float,float,bool i,uint64_t=0){x=a;y=b;z=c;inferred=i;++updates;}
     void ResetPose(float a,float b,float c,float,float,float,float){x=a;y=b;z=c;inferred=false;++resets;}
     void InvalidatePoseBaseline(){++resets;}
     void HoldPoseZeroVel(){++holds;}
+    int throwResets=0;
+    void ResetThrowHistory(){++throwResets;}
 };
 static Call left{},right{};
 static Call* g_ctrlLeft=&left;static Call* g_ctrlRight=&right;
@@ -3778,6 +4044,112 @@ class DriverPoseTests(unittest.TestCase):
             else:
                 flags = ["-std=c++17", "-Wall", "-Wextra", "-Werror", "-pedantic", "-pthread",
                          "-I", str(root / "driver_vrfusion/src"), "-isystem", str(root / "driver_vrfusion/openvr"), str(source), "-o", str(binary)]
+            subprocess.run([compiler, *flags], cwd=path, check=True)
+            subprocess.run([binary], cwd=path, check=True)
+
+
+    def test_auto_tilt_fallback_pelvf_and_chest_pitch_guards(self):
+        self.assertIn("const uint64_t legFrameMs = skeletonSampleMs;", src)
+        self.assertNotIn("const uint64_t legFrameMs = diagnostic.time;", src)
+        updates = section("    void UpdateMeasuredLeg(uint64_t frameMs,", "    bool IsActivated() const")
+        self.assertIn("AcceptPoseReceipt(frameMs,measured,xyzStrict)", updates)
+        tilt_call = section("float midAngleDeg = 0.0f;", "Vector4 lhip")
+        self.assertIn("shadowSeated || g_kinectSeated.load() || g_pendingSeatedChange.load()", tilt_call)
+        self.assertIn("tiltUpFrames = 0;", tilt_call[tilt_call.index("} else {"):])
+        self.assertIn("tiltDownFrames = 0;", tilt_call[tilt_call.index("} else {"):])
+        chest_guard = section("cin.headTracked =", "cin.spine =")
+        self.assertIn("NUI_SKELETON_POSITION_SHOULDER_CENTER] == NUI_SKELETON_POSITION_TRACKED", chest_guard)
+        # A4/D4 and R2/U2 opt-in defaults and reset wiring.
+        self.assertIn("g_optInFootLock{ false };", src)
+        self.assertIn("g_optInThrowVelocity{ false };", src)
+        load_cfg = section("static void LoadOptionalGuardSettings()", "static HANDLE")
+        self.assertIn("opt_in_foot_lock_v1", load_cfg)
+        self.assertIn("opt_in_throw_velocity_history_v1", load_cfg)
+        inv = section("const auto invalidateBody = [&]()", "if (!wasTracked) return;")
+        self.assertIn("legKinematicsGuard.Reset();", inv)
+        self.assertIn("g_ctrlLeft->ResetThrowHistory();", inv)
+        self.assertIn("g_ctrlRight->ResetThrowHistory();", inv)
+        seated_sw = section("if (g_pendingSeatedChange.exchange(false))", "DWORD flags =")
+        self.assertIn("legKinematicsGuard.Reset();", seated_sw)
+        self.assertIn("g_ctrlLeft->ResetThrowHistory();", seated_sw)
+        hands = section("bool ctrlLeftInferred =", "// Physical tracked points only")
+        self.assertEqual(hands.count("guardRoomStable ? skeletonSampleMs : 0"), 2)
+        # MEDIUM #3: IK leg pass must use isolated ikLegRollMemory (no double-stepping jointRollMemory).
+        self.assertIn("std::array<FwdUpRollMemory,6> ikLegRollMemory{};", src)
+        leg_block = section("auto applyLegOut =", "const uint64_t legFrameMs = skeletonSampleMs;")
+        self.assertIn("ikQuatFromFwdUp(side,", leg_block)
+        self.assertIn("ikQuatFromFwdUp(2 + side,", leg_block)
+        self.assertIn("ikQuatFromFwdUp(4 + side,", leg_block)
+        self.assertNotIn("quatFromFwdUp(4 + side", leg_block)
+        self.assertNotIn("quatFromFwdUp(6 + side", leg_block)
+        self.assertNotIn("quatFromFwdUp(8 + kneeIdx", leg_block)
+        self.assertEqual(src.count("ikLegRollMemory={};") + src.count("ikLegRollMemory = {};"), 3)
+
+        tilt_fn = section("static bool ComputeAutoTiltMidAngleDeg(", "// End pure tracking helpers.")
+        compiler = os.environ.get("CXX") or next(
+            (path for name in ("g++", "clang++", "cl") if (path := shutil.which(name))), None)
+        if compiler is None:
+            self.skipTest("C++17 compiler required")
+        msvc = Path(compiler).stem.lower() in ("cl", "clang-cl")
+        harness = "\n".join([
+            "#ifdef NDEBUG", "#undef NDEBUG", "#endif",
+            "#include <algorithm>", "#include <cassert>", "#include <cmath>", "#include <limits>",
+            tilt_fn,
+            "int main() {",
+            "  const float nan = std::numeric_limits<float>::quiet_NaN();",
+            "  const float inf = std::numeric_limits<float>::infinity();",
+            "  float deg = 123.0f;",
+            "  // Seated mode never commands physical motor.",
+            "  assert(!ComputeAutoTiltMidAngleDeg(true, true, 0.5f, 2.0f, true, -0.8f, true, -0.8f, true, -0.3f, true, -0.3f, true, 0.0f, deg));",
+            "  // Untracked/non-finite/out-of-range head rejected.",
+            "  assert(!ComputeAutoTiltMidAngleDeg(false, false, 0.5f, 2.0f, true, -0.8f, true, -0.8f, false, 0, false, 0, true, 0, deg));",
+            "  assert(!ComputeAutoTiltMidAngleDeg(false, true, nan, 2.0f, true, -0.8f, true, -0.8f, false, 0, false, 0, true, 0, deg));",
+            "  assert(!ComputeAutoTiltMidAngleDeg(false, true, 0.5f, inf, true, -0.8f, true, -0.8f, false, 0, false, 0, true, 0, deg));",
+            "  assert(!ComputeAutoTiltMidAngleDeg(false, true, 0.5f, 0.79f, true, -0.8f, true, -0.8f, false, 0, false, 0, true, 0, deg));",
+            "  assert(!ComputeAutoTiltMidAngleDeg(false, true, 0.5f, 4.81f, true, -0.8f, true, -0.8f, false, 0, false, 0, true, 0, deg));",
+            "  // Single tracked foot ignores untracked/glitch/NaN opposite foot.",
+            "  assert(ComputeAutoTiltMidAngleDeg(false, true, 0.8f, 2.0f, true, -0.8f, false, -5.0f, false, 0, false, 0, true, 0, deg));",
+            "  assert(std::fabs(deg - 0.0f) < 1e-4f);",
+            "  assert(ComputeAutoTiltMidAngleDeg(false, true, 0.7f, 2.0f, false, nan, true, -0.7f, false, 0, false, 0, true, 0, deg));",
+            "  assert(std::fabs(deg - 0.0f) < 1e-4f);",
+            "  // Both feet tracked picks the lower valid foot.",
+            "  assert(ComputeAutoTiltMidAngleDeg(false, true, 0.8f, 2.0f, true, -0.2f, true, -0.8f, false, 0, false, 0, true, 0, deg));",
+            "  assert(std::fabs(deg - 0.0f) < 1e-4f);",
+            "  // Single tracked knee ignores untracked opposite knee.",
+            "  assert(ComputeAutoTiltMidAngleDeg(false, true, 0.75f, 2.0f, false, -5.0f, false, -5.0f, true, -0.3f, false, -4.0f, true, 0, deg));",
+            "  assert(std::fabs(deg - 0.0f) < 1e-4f);",
+            "  // Fallback requires TRACKED finite hip.",
+            "  assert(!ComputeAutoTiltMidAngleDeg(false, true, 0.8f, 2.0f, false, 0, false, 0, false, 0, false, 0, false, 0.0f, deg));",
+            "  assert(!ComputeAutoTiltMidAngleDeg(false, true, 0.8f, 2.0f, false, 0, false, 0, false, 0, false, 0, true, nan, deg));",
+            "  assert(ComputeAutoTiltMidAngleDeg(false, true, 0.85f, 2.0f, false, 0, false, 0, false, 0, false, 0, true, 0.0f, deg));",
+            "  assert(std::fabs(deg - 0.0f) < 1e-4f);",
+            "  // Fallback pelvF seeds directly from HMD when no trusted pelvis forward exists (frameFlipped).",
+            "  float fx = 0, fy = 0, fz = 0;",
+            "  const float prev[3] = {0.0f, 0.0f, -1.0f};",
+            "  SynthesizeFallbackPelvF(false, prev, 0.0f, 1.0f, fx, fy, fz);",
+            "  assert(std::fabs(fx) < 1e-5f && std::fabs(fy) < 1e-5f && std::fabs(fz - 1.0f) < 1e-5f);",
+            "  SynthesizeFallbackPelvF(false, prev, 0.6f, 0.8f, fx, fy, fz);",
+            "  assert(std::fabs(fx - 0.6f) < 1e-5f && std::fabs(fy) < 1e-5f && std::fabs(fz - 0.8f) < 1e-5f);",
+            "  SynthesizeFallbackPelvF(false, prev, 0.0f, 0.0f, fx, fy, fz);",
+            "  assert(fx == 0.0f && fy == 0.0f && fz == -1.0f);",
+            "  // Existing 0.7/0.3 blend retained when a trusted pelvis forward is active.",
+            "  SynthesizeFallbackPelvF(true, prev, 0.0f, 1.0f, fx, fy, fz);",
+            "  assert(std::fabs(fx) < 1e-5f && std::fabs(fy) < 1e-5f && std::fabs(fz + 1.0f) < 1e-5f);",
+            "  // Non-finite HMD forward falls back safely.",
+            "  SynthesizeFallbackPelvF(false, prev, nan, 1.0f, fx, fy, fz);",
+            "  assert(fx == 0.0f && fy == 0.0f && fz == -1.0f);",
+            "  return 0;",
+            "}",
+        ])
+        with tempfile.TemporaryDirectory(prefix="vrfusion-tracking-guards-") as temp:
+            path = Path(temp)
+            source = path / "guards-fixture.cpp"
+            source.write_text(harness, encoding="utf-8")
+            binary = path / ("guards-fixture.exe" if os.name == "nt" else "guards-fixture")
+            if msvc:
+                flags = ["/nologo", "/W4", "/WX", "/std:c++17", "/EHsc", "/utf-8", "/O2", str(source), f"/Fe:{binary}"]
+            else:
+                flags = ["-std=c++17", "-Wall", "-Wextra", "-Werror", "-pedantic", "-O2", str(source), "-o", str(binary)]
             subprocess.run([compiler, *flags], cwd=path, check=True)
             subprocess.run([binary], cwd=path, check=True)
 

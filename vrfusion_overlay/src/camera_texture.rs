@@ -21,6 +21,7 @@ pub(super) struct CameraTexture {
     scope:Option<Scope>,
     accepted:Option<Instant>,
     high_sequence:u64,
+    high_received:Option<Instant>,
     last_now:Option<Instant>,
 }
 
@@ -47,7 +48,7 @@ impl CameraTexture {
         if !monotonic(&mut self.last_now,now){self.retire(vr,handle);return;}
         let scope=scope.filter(|s|s.epoch&1!=0&&s.enabled<=now);
         if scope!=self.scope{
-            self.retire(vr,handle);self.scope=scope;self.high_sequence=0;
+            self.retire(vr,handle);self.scope=scope;self.high_sequence=0;self.high_received=None;
         }
         self.sync_generation(vr,handle);
         let Some(scope)=scope else{self.retire(vr,handle);return;};
@@ -56,12 +57,14 @@ impl CameraTexture {
                 (frame.width as usize).checked_mul(frame.height as usize).and_then(|n|n.checked_mul(4))==Some(frame.pixels.len());
             if frame.epoch!=scope.epoch||frame.sequence==0||frame.sequence<=self.high_sequence||!valid_layout
                 ||!camera_frame_current(frame.received,scope.enabled,now)
-                ||self.accepted.is_some_and(|previous|frame.received<previous){
+                ||self.high_received.is_some_and(|previous|frame.received<previous){
                 self.retire(vr,handle);return;
             }
-            // Even a failed upload consumes this new frame. Never replay it
-            // when the underlying device recovers.
+            // A valid observation advances both high-water marks even if
+            // its texture never becomes visible. GPU reset/hide/clear/failed
+            // upload only discard presentation, never receipt chronology.
             self.high_sequence=frame.sequence;
+            self.high_received=Some(frame.received);
             self.texture.invalidate();
             let last=&mut self.last_now;
             let current=||{let now=clock();monotonic(last,now)&&camera_frame_current(frame.received,scope.enabled,now)};
@@ -139,6 +142,39 @@ mod tests{
                 let calls=vr.take();assert!(calls.contains(&"hide")&&calls.contains(&"clear"),"{calls:?}");
                 assert!(cam.accepted.is_none());
             }
+        }
+    }
+    #[test]
+    fn receipt_time_high_water_survives_gpu_loss_failed_submission_and_retirement(){
+        let t=Instant::now();let at=|ms|t+Duration::from_millis(ms);
+        for loss in ["after_show", "upload", "alpha", "show"] {
+            let vr=Mock::default();let mut cam=CameraTexture::default();let scope=Scope{epoch:1,enabled:t};
+            if loss!="after_show"{vr.bump_on.set(Some(loss));}
+            cam.update(&vr,1,Some(scope),Some(frame(1,1,at(200))),||at(200));vr.take();
+            if loss=="after_show"{vr.gen.set(vr.gen.get()+1);cam.sync_generation(&vr,1);vr.take();}
+            assert!(cam.accepted.is_none());
+            // A larger sequence is not permission to move the observation
+            // clock backwards, even though the previous pixels are gone.
+            cam.update(&vr,1,Some(scope),Some(frame(1,2,at(150))),||at(210));
+            assert!(!vr.take().contains(&"upload"),"older receipt admitted after {loss}");
+            assert!(cam.accepted.is_none());
+            // A new sample from the same time/high-water is allowed when
+            // sequence increases (clock granularity need not be unique).
+            cam.update(&vr,1,Some(scope),Some(frame(1,3,at(200))),||at(210));
+            assert!(vr.take().contains(&"show"));
+            // Expiry retires pixels, not observation chronology. An old
+            // frame is still rejected, a truly fresh one can recover.
+            cam.update(&vr,1,Some(scope),Some(frame(1,4,at(300))),||at(310));vr.take();
+            cam.update(&vr,1,Some(scope),None,||at(800));vr.take();
+            assert!(cam.accepted.is_none());
+            cam.update(&vr,1,Some(scope),Some(frame(1,5,at(299))),||at(801));
+            assert!(!vr.take().contains(&"upload"));
+            cam.update(&vr,1,Some(scope),Some(frame(1,6,at(801))),||at(801));
+            assert!(vr.take().contains(&"show"));
+            // A genuine new enable epoch starts with independent evidence.
+            let new=Scope{epoch:3,enabled:at(810)};
+            cam.update(&vr,1,Some(new),Some(frame(3,1,at(811))),||at(811));
+            assert!(vr.take().contains(&"show"));
         }
     }
     #[test]

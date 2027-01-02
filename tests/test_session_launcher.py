@@ -4190,5 +4190,81 @@ if(!$failed -or $script:closedReaders -ne 2 -or !$pending.Task.IsFaulted){throw 
         self.assertEqual(res.returncode, 0, (res.stdout, res.stderr))
 
 
+class BoundedNativeHelperOutput(unittest.TestCase):
+    """Use the actual launcher pipe reader with harmless local Python children."""
+
+    def run_fixture(self, body):
+        shells = list(dict.fromkeys(filter(None, (shutil.which("powershell.exe"), PWSH))))
+        if not shells:
+            self.skipTest("PowerShell not found")
+        preamble = r"""
+$ErrorActionPreference='Stop'
+$errors=$null
+$ast=[System.Management.Automation.Language.Parser]::ParseFile($env:VRF_LAUNCHER,[ref]$null,[ref]$errors)
+if($errors.Count){throw ($errors -join "`n")}
+foreach($n in $ast.FindAll({param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -in @('Initialize-RefreshProbeObserver','Observe-AbandonedTask','Format-NativeArguments','Invoke-SessionAdb')},$true)) {
+    Invoke-Expression $n.Extent.Text
+}
+Initialize-RefreshProbeObserver
+$script:cancelled=$false
+function Test-Cancelled {return $script:cancelled}
+function Assert-SessionPowerLifetime {}
+function Update-ImuSession($Lease) {}
+function Update-PhoneTrackingLease($Lease) {}
+function Update-PcAudioBridge($Audio) {}
+$python=$env:VRF_TEST_PYTHON
+"""
+        env = {**os.environ, "VRF_LAUNCHER": str(LAUNCHER), "VRF_TEST_PYTHON": sys.executable}
+        for shell in shells:
+            with self.subTest(shell=shell):
+                result = subprocess.run([shell, "-NoProfile", "-Command", preamble+body],
+                                        env=env, capture_output=True, text=True, timeout=30)
+                self.assertEqual(result.returncode, 0, (result.stdout, result.stderr))
+
+    def test_retention_limits_and_structured_output_fail_closed(self):
+        self.run_fixture(r"""
+# In-memory deterministic proof of bounded retention, independent of OS pipe scheduling.
+foreach($count in @(0,4096,4097,1048576)) {
+    $memory=[IO.MemoryStream]::new([Text.Encoding]::ASCII.GetBytes(('a'*$count)))
+    $reader=[IO.StreamReader]::new($memory)
+    try {
+        $answer=[VrfusionBoundedReader]::Read($reader,4096).GetAwaiter().GetResult()
+        if($answer.Text.Length -ne [Math]::Min(4096,$count) -or $answer.Overflow -ne ($count -gt 4096)){throw 'Capture bound or overflow classification failed'}
+    } finally {$reader.Dispose()}
+}
+$ok=Invoke-SessionAdb $python @('-c','import sys; sys.stdout.write("first\nsecond\n"); sys.stderr.write("note")') -Quiet
+if($ok.Code -ne 0 -or $ok.Cancelled -or $ok.Lines.Count -ne 3 -or $ok.Lines[0] -cne 'first' -or $ok.Lines[1] -cne 'second' -or $ok.Lines[2] -cne '' -or $ok.Error -cne 'note'){throw 'Normal exact receipt changed'}
+$edge=Invoke-SessionAdb $python @('-c','print("x"*65536,end="")') -Quiet
+if($edge.Code -ne 0 -or $edge.Lines.Count -ne 1 -or $edge.Lines[0].Length -ne 65536){throw 'Exact boundary should pass'}
+$bad=Invoke-SessionAdb $python @('-c','import sys; sys.stdout.write("GPU_NATIVE_L4_CAPS:V1=1\n"+"x"*2000000); sys.stderr.write("e"*2000000)') -Quiet
+if($bad.Code -ne 125 -or $bad.Cancelled -or $bad.Lines.Count -ne 0 -or $bad.Error -cne ''){throw 'Oversized receipt was accepted or leaked its prefix'}
+$err=Invoke-SessionAdb $python @('-c','import sys; print("usable"); sys.stderr.write("e"*1000000)') -Quiet
+if($err.Code -ne 0 -or $err.Lines[0] -cne 'usable' -or $err.Error -cne ''){throw 'Oversized optional diagnostics changed a valid receipt'}
+""")
+
+    def test_forward_ack_with_flood_and_inherited_pipes(self):
+        self.run_fixture(r"""
+$script:cancelled=$true
+# FinishOnStop remains transactional. Read and discard stdout while the child
+# is able to exit, even with both pipes larger than OS pipe capacity.
+$ack=Invoke-SessionAdb $python @('-c','import sys; sys.stdout.write("x"*2000000); sys.stderr.write("e"*2000000); sys.exit(7)') -FinishOnStop -ExitCodeOnly -Quiet
+if($ack.Code -ne 7 -or $ack.Cancelled -or $ack.Lines -or $ack.Error -cne ''){throw 'Flood hid or changed exit ACK'}
+# A bounded-lived child inherits both pipes from the exiting helper. Its
+# outstanding readers must not hide an exit ACK or wait for EOF/timeout.
+$held=Invoke-SessionAdb $python @('-c','import sys,subprocess; subprocess.Popen([sys.executable,"-c","import time; time.sleep(3)"],stdout=sys.stdout,stderr=sys.stderr); sys.exit(9)') -FinishOnStop -ExitCodeOnly -TimeoutMs 1500 -Quiet
+if($held.Code -ne 9 -or $held.Cancelled -or $held.Lines){throw 'Inherited pipe hid exit ACK'}
+""")
+
+    def test_cancel_and_timeout_do_not_return_partial_output(self):
+        self.run_fixture(r"""
+$script:cancelled=$true
+$cancel=Invoke-SessionAdb $python @('-c','raise Exception("must not run")') -Quiet
+if($cancel.Code -ne 124 -or !$cancel.Cancelled -or $cancel.Lines.Count -ne 0){throw 'Pre-start cancellation changed'}
+$script:cancelled=$false
+$timeout=Invoke-SessionAdb $python @('-c','import sys,time; print("partial",flush=True); time.sleep(3)') -TimeoutMs 400 -Quiet
+if($timeout.Code -ne 124 -or $timeout.Cancelled -or $timeout.Lines.Count -ne 0){throw 'Timeout returned partial data'}
+""")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

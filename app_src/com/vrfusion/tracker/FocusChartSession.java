@@ -47,6 +47,21 @@ final class FocusChartSession {
     boolean visible(){return visible;}
     int pointer(){return pointer;}
 
+    /** Equal integer-pixel eye bounds. A fractional-width eye on an odd
+     * preview can sample the same raster at a different subpixel phase in
+     * each eye, which masquerades as an optical sharpness difference. */
+    static int eyeSide(int width,int height,int padding){
+        if(width<=0||height<=0||padding<0)return 0;
+        long w=(long)width-2L*padding,h=(long)height-2L*padding;
+        if(w<2||h<1)return 0;
+        return (int)Math.min(w/2,h);
+    }
+    /** Center exactly like an integer-pixel CENTER-gravity layout; odd
+     * leftover pixels belong to margins rather than unequal eye phases. */
+    static int centerOffset(int extent,int occupied){
+        return (extent-occupied)/2;
+    }
+
     /** Symmetric eye-local crop of the immutable 1080px source. */
     static float cropSide(State state){return state==State.ZOOM?EYE_PIXELS/HELD_ZOOM:EYE_PIXELS;}
 }

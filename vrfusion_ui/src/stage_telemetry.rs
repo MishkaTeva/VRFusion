@@ -58,6 +58,9 @@ pub(super) struct AdviceReceipt {
     pub sequence:u64,
     pub emitted:u64,
     pub pressure:VramPressure,
+    pub usage_pm:u32,
+    pub shrink_pm:u32,
+    pub observed_now:u64,
 }
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub(super) enum AdviceGap { Owner, Ambiguous, Missing, Stale }
@@ -445,7 +448,7 @@ impl Session{
         if o.advice_conflict||o.advice_incomplete{return Err(AdviceGap::Ambiguous);}
         let sample=o.vram.ok_or(AdviceGap::Missing)?;
         if !now.checked_sub(sample.emitted).is_some_and(|age|age<TTL_MS){return Err(AdviceGap::Stale);}
-        Ok(AdviceReceipt{scope:o.advice_scope.clone(),sequence:o.vram_seq,emitted:sample.emitted,pressure:sample.pressure})
+        Ok(AdviceReceipt{scope:o.advice_scope.clone(),sequence:o.vram_seq,emitted:sample.emitted,pressure:sample.pressure,usage_pm:sample.usage_pm,shrink_pm:sample.shrink_pm,observed_now:now})
     }
 }
 #[cfg(test)]

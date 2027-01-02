@@ -3,6 +3,7 @@ use std::net::UdpSocket;
 use std::thread;
 use std::time::{Duration, Instant};
 
+mod software_blend;
 mod hud_text;
 mod hud_notice;
 mod hud_evidence;
@@ -392,19 +393,6 @@ struct Canvas {
     buf: Vec<u8>,
 }
 
-#[inline]
-fn srgb_to_linear(v: u8) -> f32 {
-    let x = v as f32 / 255.0;
-    if x <= 0.04045 { x / 12.92 } else { ((x + 0.055) / 1.055).powf(2.4) }
-}
-
-#[inline]
-fn linear_to_srgb(y: f32) -> u8 {
-    let y = y.clamp(0.0, 1.0);
-    let x = if y <= 0.0031308 { y * 12.92 } else { 1.055 * y.powf(1.0 / 2.4) - 0.055 };
-    (x * 255.0).round().clamp(0.0, 255.0) as u8
-}
-
 impl Canvas {
     fn new(w: usize, h: usize) -> Self {
         Self { w, h, buf: vec![0; w * h * 4] }
@@ -426,37 +414,8 @@ impl Canvas {
             return;
         }
         let idx = ((y as usize) * self.w + (x as usize)) * 4;
-        if a == 255 {
-            self.buf[idx] = r; self.buf[idx + 1] = g; self.buf[idx + 2] = b; self.buf[idx + 3] = 255;
-        } else if a > 0 {
-            // Porter-Duff src-over for straight (unpremultiplied) RGBA buffers.
-            let sa = a as f32 / 255.0;
-            let da = self.buf[idx + 3] as f32 / 255.0;
-            let out_a = sa + da * (1.0 - sa);
-            if out_a > 0.0 {
-                let dst_weight = da * (1.0 - sa);
-                let dr = self.buf[idx];
-                let dg = self.buf[idx + 1];
-                let db = self.buf[idx + 2];
-                if da == 0.0 || (r == dr && g == dg && b == db) {
-                    self.buf[idx] = r;
-                    self.buf[idx + 1] = g;
-                    self.buf[idx + 2] = b;
-                } else {
-                    let blend_ch = |src: u8, dst: u8| -> u8 {
-                        if src == dst {
-                            return src;
-                        }
-                        let lin = (srgb_to_linear(src) * sa + srgb_to_linear(dst) * dst_weight) / out_a;
-                        linear_to_srgb(lin)
-                    };
-                    self.buf[idx] = blend_ch(r, dr);
-                    self.buf[idx + 1] = blend_ch(g, dg);
-                    self.buf[idx + 2] = blend_ch(b, db);
-                }
-                self.buf[idx + 3] = (out_a * 255.0).round().clamp(0.0, 255.0) as u8;
-            }
-        }
+        let dst = [self.buf[idx], self.buf[idx+1], self.buf[idx+2], self.buf[idx+3]];
+        self.buf[idx..idx+4].copy_from_slice(&software_blend::source_over([r,g,b,a], dst));
     }
 
     fn fill_rect(&mut self, x0: isize, y0: isize, rw: isize, rh: isize, r: u8, g: u8, b: u8, a: u8) {
@@ -481,10 +440,11 @@ impl Canvas {
             }
             return;
         }
+        let mut blend = software_blend::RectBlend::new([r,g,b,a]);
         for y in y_start..y_end {
-            for x in x_start..x_end {
-                self.blend_px(x as isize, y as isize, r, g, b, a);
-            }
+            let row_start = (y * self.w + x_start) * 4;
+            let row_end = (y * self.w + x_end) * 4;
+            blend.row(&mut self.buf[row_start..row_end]);
         }
     }
 
@@ -540,6 +500,7 @@ impl Canvas {
             'N' => [0x7F, 0x04, 0x08, 0x10, 0x7F],
             'O' => [0x3E, 0x41, 0x41, 0x41, 0x3E],
             'P' => [0x7F, 0x09, 0x09, 0x09, 0x06],
+            'Q' => [0x3E, 0x41, 0x51, 0x21, 0x5E],
             'R' => [0x7F, 0x09, 0x19, 0x29, 0x46],
             'S' => [0x46, 0x49, 0x49, 0x49, 0x31],
             'T' => [0x01, 0x01, 0x7F, 0x01, 0x01],
@@ -548,6 +509,7 @@ impl Canvas {
             'W' => [0x3F, 0x40, 0x38, 0x40, 0x3F],
             'X' => [0x63, 0x14, 0x08, 0x14, 0x63],
             'Y' => [0x07, 0x08, 0x70, 0x08, 0x07],
+            'Z' => [0x61, 0x51, 0x49, 0x45, 0x43],
             '.' => [0x00, 0x60, 0x60, 0x00, 0x00],
             ':' => [0x00, 0x36, 0x36, 0x00, 0x00],
             '-' => [0x08, 0x08, 0x08, 0x08, 0x08],
@@ -1071,7 +1033,7 @@ fn main() {
                 has_current_grid = next.grid.iter().any(|&v| v != 0);
                 let evidence=hud_evidence::Evidence::observe(&next,Duration::ZERO,has_current_grid);
                 if age>=RADAR_MAX_AGE{radar_notice.reset();proximity.reset();}
-                proximity.retire_missing(evidence);
+                proximity.observe_drained_packet(evidence,evidence.radar_live&&next.min_obs_dist<alert_dist);
                 packet_count += 1;
                 pkt = next;
                 got_pkt = true;
@@ -1182,6 +1144,75 @@ mod tests {
         });
         vr.destroy_overlay(h);
         assert_eq!(result, Ok(()));
+    }
+
+    // Manual, CPU-only benchmark of the actual floor/radar render entry
+    // points. No timing threshold in CI, hardware or SteamVR initialization.
+    #[test]
+    #[ignore = "manual CPU-only synthetic overlay render benchmark"]
+    fn synthetic_overlay_render_benchmark() {
+        let mut pkt: VFRadarPacket = unsafe { std::mem::zeroed() };
+        pkt.magic = *b"VFRD";
+        pkt.grid_w = 64;
+        pkt.grid_h = 64;
+        pkt.kinect_tracking = 1;
+        pkt.imu_alive = 1;
+        pkt.head_y = 1.65;
+        pkt.lhand_x = -0.5;
+        pkt.lhand_y = 1.3;
+        pkt.rhand_x = 0.6;
+        pkt.rhand_y = 0.8;
+        pkt.nearest_obs_x = 0.5;
+        pkt.nearest_obs_z = 0.5;
+        pkt.min_obs_dist = 0.5f32.hypot(0.5);
+        pkt.floor_y = -1.65;
+        pkt.tilt_deg = -5.0;
+        for (i, v) in pkt.grid.iter_mut().enumerate() {
+            *v = match (i + i / 64) % 8 {
+                0 => 0,
+                1..=4 => 1,
+                n => (80 + n * 20) as u8,
+            };
+        }
+        let mut floor = Canvas::new(256, 256);
+        let mut hud = Canvas::new(HUD_W, HUD_H);
+        let mut render = |n: u32| {
+            pkt.seq = n;
+            pkt.grid[((n as usize) * 37) % (64 * 64)] = if n % 2 == 0 { 125 } else { 77 };
+            render_floor_grid(&mut floor, Some(&pkt), 0.85);
+            render_radar_hud(&mut hud, &pkt, 0.85);
+            std::hint::black_box(&floor.buf);
+            std::hint::black_box(&hud.buf);
+        };
+        for n in 0..16 { render(n); }
+        let started = Instant::now();
+        for n in 16..216 { render(n); }
+        let elapsed = started.elapsed();
+        let hash = |buf: &[u8], skip_heartbeat_q: bool| {
+            let mut h = 0xcbf29ce484222325u64;
+            for (i, &b) in buf.iter().enumerate() {
+                let px = (i / 4) % HUD_W;
+                let py = (i / 4) / HUD_W;
+                // Keep the benchmark comparable across the font's Q fix.
+                if skip_heartbeat_q && (236..246).contains(&px) && (172..186).contains(&py) { continue; }
+                h = (h ^ u64::from(b)).wrapping_mul(0x100000001b3);
+            }
+            h
+        };
+        println!("rendered 200 floor+radar pairs in {:.2} ms; floor={:016x} hud_without_seq_q={:016x}",
+            elapsed.as_secs_f64()*1000.0, hash(&floor.buf, false), hash(&hud.buf, true));
+    }
+
+    #[test]
+    fn bitmap_font_renders_every_ascii_letter_and_dynamic_label() {
+        let labels = ["ABCDEFGHIJKLMNOPQRSTUVWXYZ", "0123456789", "SEQ:9999", "HOLD BACK + START TO CLOSE", "VIEW ONLY - GAME INPUT PAUSED"];
+        for label in labels {
+            for ch in label.chars().filter(|ch| !ch.is_ascii_whitespace()) {
+                let mut c = Canvas::new(8, 8);
+                c.draw_char(0, 0, ch, 1, 255, 255, 255, 255);
+                assert!(c.buf.chunks_exact(4).any(|p| p[3] > 0), "missing glyph {ch:?} in {label:?}");
+            }
+        }
     }
 
     #[test]
@@ -1380,6 +1411,47 @@ mod tests {
         assert_eq!(&canvas.buf[outside..outside + 4], &[0, 0, 0, 0]);
         canvas.fill_rect(100, 100, 5, 5, 1, 2, 3, 255);
         canvas.fill_rect(0, 0, 0, 5, 1, 2, 3, 255);
+    }
+
+    #[test]
+    fn translucent_rectangles_match_scalar_clipping_across_overlapping_draws() {
+        let mut fast = Canvas::new(27, 21);
+        let mut scalar = Canvas::new(27, 21);
+        let mut rng = 0x98B7_5F23u32;
+        let mut next = || { rng = rng.wrapping_mul(1664525).wrapping_add(1013904223); rng };
+        // Both repeated and unique destinations, including transparent
+        // nonblack pixels and partial alpha.
+        for (i, px) in fast.buf.chunks_exact_mut(4).enumerate() {
+            let bits = next().to_le_bytes();
+            px.copy_from_slice(if i % 5 < 3 { &[5, 33, 164, 147] } else { &bits });
+        }
+        scalar.buf.copy_from_slice(&fast.buf);
+        let cases = [
+            (-4, -5, 10, 10), (22, 18, 30, 20), (0, 0, 27, 21),
+            (isize::MIN, 0, isize::MAX, 21), (0, isize::MIN, 27, isize::MAX),
+            (isize::MAX - 2, 0, 27, 21), (0, isize::MAX - 2, 27, 21),
+            (-1, 0, isize::MAX, 21), (0, -1, 27, isize::MAX),
+            (0, 0, 0, 1), (0, 0, 1, -3), (0, 0, 4, 4),
+        ];
+        for i in 0..256 {
+            let (x0,y0,rw,rh) = cases.get(i).copied().unwrap_or_else(||
+                ((next() % 60) as isize - 24, (next() % 55) as isize - 18,
+                 (next() % 45) as isize - 3, (next() % 42) as isize - 2));
+            let bits = next().to_le_bytes();
+            let [r,g,b,_] = bits;
+            let a = i as u8; // Exercise every possible source alpha.
+            fast.fill_rect(x0,y0,rw,rh,r,g,b,a);
+            if rw > 0 && rh > 0 {
+                for y in 0..scalar.h as isize {
+                    for x in 0..scalar.w as isize {
+                        if x >= x0 && x < x0.saturating_add(rw) && y >= y0 && y < y0.saturating_add(rh) {
+                            scalar.blend_px(x,y,r,g,b,a);
+                        }
+                    }
+                }
+            }
+            assert_eq!(fast.buf, scalar.buf, "draw {i}: ({x0},{y0},{rw},{rh})");
+        }
     }
 
     #[test]

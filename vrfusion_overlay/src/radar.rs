@@ -216,6 +216,12 @@ pub(super) struct ProximityAlert {
 }
 
 impl ProximityAlert {
+    // A real contrary measurement breaks consecutive confirmation, but
+    // must not remove the already-confirmed, bounded visibility hold.
+    pub(super) fn break_confirmation(&mut self) {
+        self.count=0;self.last_near=None;
+    }
+
     pub(super) fn update(&mut self, now: Duration, fresh: bool, new_packet: bool, near: bool) -> bool {
         if !fresh {
             *self = Self::default();
@@ -230,8 +236,7 @@ impl ProximityAlert {
                 self.last_near = Some(now);
                 if self.count >= 4 { self.hold_until = Some(now + ALERT_HOLD); }
             } else {
-                self.count = 0;
-                self.last_near = None;
+                self.break_confirmation();
             }
         }
         self.hold_until.is_some_and(|until| now < until)

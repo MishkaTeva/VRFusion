@@ -8,9 +8,10 @@ int main(){
     const FrameKey frame{2,7};
     Evidence e{frame,{1080,1080},{1080,1080},0,true};
     unsigned checked=0;
-    for(int shift=-120;shift<=120;++shift){
-        e.shift=shift;
-        assert(Build(true,true,2160,1080,frame,e,map));
+    const auto check=[&](const Evidence& geometry,bool symmetric=false){
+        const int shift=geometry.shift;
+        map.fill(-99);
+        assert(Build(true,true,2160,1080,frame,geometry,map));
         unsigned low=0,high=0,neutral=0;
         for(int row=0;row<68;++row)for(int col=0;col<135;++col){
             // Independent pixel-domain oracle: classify each of a block's
@@ -22,8 +23,9 @@ int main(){
                 int sx=x-eye*1080-delta;
                 if(sx<0||sx>=1080)available=false;
             }
-            const double x=first+8.0-eye*1080-delta-540.0;
-            const double y=(row*16+std::min(row*16+16,1080))*.5-540.0;
+            const auto centre=eye?geometry.right:geometry.left;
+            const double x=first+8.0-eye*1080-delta-centre.x2*.5;
+            const double y=(row*16+std::min(row*16+16,1080))*.5-centre.y2*.5;
             const double squared=x*x+y*y;
             const int expected=available?(squared<=270.0*270.0?-3:squared>=486.0*486.0?2:0):0;
             const int got=map[static_cast<std::size_t>(row*135+col)];
@@ -31,8 +33,19 @@ int main(){
             if(got<0)++low;else if(got>0)++high;else ++neutral;
             ++checked;
         }
-        assert(low>1000&&high>1000&&neutral>1000);
+        assert(low&&high&&neutral);
+        if(symmetric)assert(low>1000&&high>1000&&neutral>1000);
+    };
+    for(int shift=-120;shift<=120;++shift){
+        e.shift=shift;
+        check(e,true);
+        check({frame,{919,1231},{1217,853},shift,true});
     }
+    // Last row is only eight pixels tall. Hit both inclusive radii exactly.
+    check({frame,{556,2152},{1004,2152},0,true});
+    assert(map[67*135]==-3&&map[67*135+68]==2);
+    check({frame,{557,2152},{1003,2152},0,true});
+    assert(map[67*135]==0&&map[67*135+68]==0);
     const auto flat=[&]{return std::all_of(map.begin(),map.end(),[](auto n){return n==0;});};
     const auto reject=[&](bool on,bool path,int w,int h,FrameKey key,Evidence value){
         map.fill(-99);

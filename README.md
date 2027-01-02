@@ -200,7 +200,7 @@ Windows PC                                      Android phone
 SteamVR compositor                              VRFusion app
   │  2160 × 1080 SBS                                │
   ├─ D3D11 shared textures ─┐                       │
-  └─ versioned RGBA pipe ──┴─ NVENC ── TCP 6004 ─► MediaCodec
+  └─ versioned RGBA pipe ───┴─ NVENC ── TCP 6004 ─► MediaCodec
 OpenVR driver ◄────────────────────── UDP 9550 ─── IMU
   ├─ Kinect v1 skeleton / FBT (optional)
   └─ XInput controllers (optional)
@@ -374,3 +374,23 @@ VRFusion is licensed under the [MIT License](LICENSE). Third-party libraries, he
 VRFusion распространяется по [лицензии MIT](LICENSE). Сторонние библиотеки, заголовки и инструменты имеют собственные лицензии. Ошибки и предложения: [Issues](https://github.com/MishkaTeva/VRFusion/issues), правила участия — [CONTRIBUTING.md](CONTRIBUTING.md).
 
 - [Exclusive primary admission (experimental)](docs/exclusive_primary.md): explicit Optics-tab or CLI stop/retire/start with an exact owned phone, SDR and no audio; Control Center waits for the owned retirement receipt or a deliberate manual check. No seamless hot-swap.
+
+- Android: Settings → Interface → Language saves a local choice (phone language, English, or Russian) while idle, applied at the next opening. No active session is restarted; the existing Control Center language override remains supported.
+- Android: Настройки → Интерфейс → Язык сохраняет локальный выбор (язык телефона, English или Русский) без активной сессии, применяемый при следующем открытии. Активная сессия не перезапускается; переопределение языка панелью ПК сохранено.
+
+- PC Control Center: the local **Error reference** searches supported runtime codes by number, symbol or Russian/English label and can copy the fixed hint. It does not inspect logs, diagnose a current cause or send anything.
+- PC Control Center: локальный **Справочник ошибок** ищет поддерживаемые коды по номеру, символу, русскому или английскому названию и копирует фиксированную подсказку. Не читает логи, не определяет текущую причину и ничего не отправляет.
+
+- PC Control Center: optional 60-second VRAM pressure history in the Video card uses only fresh, owned Native GPU reports. Usage is relative to the current budget; shrink is relative to the baseline. Leaving the dashboard, losing focus, changing owner/route/epoch or stale evidence clears the local history. No extra GPU probes or export.
+- PC Control Center: опциональная история давления VRAM за 60 секунд в блоке «Видео» использует только свежие отчёты текущей Native GPU-сессии. Занято — доля текущего бюджета, сжатие — относительно исходного. Смена владельца, маршрута, эпохи, выход с панели, потеря фокуса или устаревшие данные очищают историю. Без дополнительных запросов GPU и экспорта.
+
+- PC device diagnostics: canceled ADB inventory queries retain their worker slot until actual completion; a stale result cannot populate a new device selection. Launcher subprocess output is bounded while streaming and a canceled render-cap watchdog cannot restore a successor's lease.
+- Диагностика ПК: при отмене списка ADB новый запрос ждёт фактического завершения предыдущего; устаревшие результаты не подменяют выбранное устройство. Ограничены буферы вывода лаунчера, а старый render-cap watchdog не может восстановить настройки новой сессии.
+- Android: direct AVC/HEVC input is admitted only within the original monotonic deadline; thermal recovery requires fresh evidence from a sensor that contributed to a held warning. Focus-chart eyes use identical integer-pixel rectangles; no density-dependent bitmap rescaling. Companion polling and overlay pointer presentation preserve their existing lease/receipt expiry and require neutral after a discontinuity.
+- Android: прямой ввод AVC/HEVC проверяется до конца исходного срока; охлаждение подтверждает датчик, вызвавший удерживаемое предупреждение. Фокусировочная таблица рисуется в одинаковых целочисленных областях без повторного масштабирования по DPI. Указатель Companion и VR-меню не продлевают устаревший результат; после разрыва требуется нейтральное состояние.
+- Performance: native PCM queue/serialization and NVENC latency statistics avoid allocations in measured synthetic hot loops; software radar/floor compositing preserves exact pixels apart from corrected glyphs. Release ZIP validation and packaging stream bounded chunks and verify the same included bytes; all improvements preserve the existing protocols. Synthetic measurements are not live FPS, latency or visual-quality claims.
+- Производительность: синтетические проверки подтвердили отсутствие аллокаций в горячих циклах очереди PCM, сериализации и статистики NVENC; программный рендер радара и пола сохраняет пиксели кроме исправленных букв. Упаковка/проверка ZIP читает ограниченные порции и проверяет те же включённые байты. Протоколы не меняются; синтетические измерения не подтверждают реальный FPS или задержку.
+- Experimental Kinect driver guards `opt_in_foot_lock_v1` and `opt_in_throw_velocity_history_v1` are both off unless explicitly enabled in the driver settings; they use measured/confidence-checked evidence for soft foot lock and release velocity. Recenter, floor, epoch, loss and seated transitions invalidate state. Synthetic tests and DLL build only; physical calibration, SteamVR/VRChat behavior and thresholds remain unverified.
+- Экспериментальные защитные режимы драйвера Kinect `opt_in_foot_lock_v1` и `opt_in_throw_velocity_history_v1` по умолчанию выключены. При явном включении используют проверенные измерения для мягкой фиксации стоп и скорости отпускания. Смена пола, эпохи, потеря трекинга, центрирование и сидячий режим сбрасывают состояние. Проверены синтетические тесты и сборка DLL, не реальная калибровка и поведение в SteamVR/VRChat.
+- Experimental native pressure bitrate reduction is CLI-only, default off and one-way for eligible SDR CBR TCP sessions; local IDR send confirmation is not decoder ACK. No automatic launcher or phone control. See the [native encoder notes](tools/native_nvenc/README.md).
+- Экспериментальное снижение битрейта при подтверждённом давлении на TCP — только CLI, по умолчанию выключено, однократное для подходящего SDR CBR-сеанса. Подтверждение локальной отправки IDR не является ACK декодера. См. [описание нативного кодировщика](tools/native_nvenc/README.md).

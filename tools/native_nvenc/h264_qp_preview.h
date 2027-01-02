@@ -43,20 +43,28 @@ inline bool Build(bool optIn,bool h264SdrCbr,int width,int height,
         evidence.shift > vrfusion::kMaxViewportShift||
         !ValidCentre(evidence.left,-evidence.shift)||
         !ValidCentre(evidence.right,evidence.shift))return false;
-    for(int by=0;by<kRows;++by) {
-        const int y0=by*kMb,y1=(y0+kMb<kHeight?y0+kMb:kHeight);
-        for(int bx=0;bx<kColumns;++bx) {
-            const int x0=bx*kMb,x1=x0+kMb;
-            if(x0<kEye&&x1>kEye)continue;
-            const int eye=x0>=kEye?1:0;
-            const auto r=vrfusion::ExactEyeShift(eye,kEye,evidence.shift);
-            if(x0<r.destinationX||x1>r.destinationX+r.width)continue;
-            const auto c=eye?evidence.right:evidence.left;
-            const int centreX2=2*eye*kEye+c.x2+2*(eye?evidence.shift:-evidence.shift);
-            const int dx=x0+x1-centreX2,dy=y0+y1-c.y2;
-            const int distance2=dx*dx+dy*dy;
-            output[static_cast<std::size_t>(by*kColumns+bx)]=
-                distance2<=540*540?-3:(distance2>=972*972?2:0);
+    for(int eye=0;eye<2;++eye) {
+        const auto r=vrfusion::ExactEyeShift(eye,kEye,evidence.shift);
+        // Round both edges inward to whole blocks in the stereo image.
+        // Padding and the block straddling the eye boundary stay neutral.
+        const int first=(r.destinationX+kMb-1)/kMb;
+        const int end=(r.destinationX+r.width)/kMb;
+        const auto c=eye?evidence.right:evidence.left;
+        const int centreX2=2*eye*kEye+c.x2+2*(eye?evidence.shift:-evidence.shift);
+        std::array<int,kColumns> dxSquared{};
+        for(int bx=first;bx<end;++bx) {
+            const int dx=(2*bx+1)*kMb-centreX2;
+            dxSquared[static_cast<std::size_t>(bx)]=dx*dx;
+        }
+        for(int by=0;by<kRows;++by) {
+            const int y0=by*kMb,y1=(y0+kMb<kHeight?y0+kMb:kHeight);
+            const int dy=y0+y1-c.y2;
+            const int inner=540*540-dy*dy,outer=972*972-dy*dy;
+            for(int bx=first;bx<end;++bx) {
+                const int x2=dxSquared[static_cast<std::size_t>(bx)];
+                output[static_cast<std::size_t>(by*kColumns+bx)]=
+                    x2<=inner?-3:(x2>=outer?2:0);
+            }
         }
     }
     return true;

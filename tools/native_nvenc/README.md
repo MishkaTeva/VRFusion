@@ -48,6 +48,13 @@ restore the previous safe transport, not claim success. Status messages:
 0 when `black=1`), `GPU_NATIVE_EPOCH`, `GPU_NATIVE_RESULT`, `GPU_NATIVE_FAILED`.
 The launcher must not let an independent raw encoder own the same stream.
 
+The result statistics keep the last 600 samples per latency metric in fixed-size
+windows, with the original session-wide mean and rolling p95 semantics. The
+CPU-only `test_consumer_stats.cpp` fixture verifies the result line, percentile
+parity and zero ordinary heap allocations for the sample updates and p95 queries;
+it does not measure live GPU FPS or latency. Windows CI runs the fixture without
+opening NVENC, a video stream, or a phone connection.
+
 The production launcher policy selects the helper for compatible SDR HEVC/H.264 or opt-in native Main10 modes, no experimental frame markers, nominal input 120 FPS, a confirmed physical
 display refresh, and any valid decimal output rate in the range 1..120 FPS at
 or below that refresh. It checks the helper file first. HEVC is still the default
@@ -301,6 +308,26 @@ It cleans only its own child processes and temporary stop-path directory.
 Bitrate configuration success on synthetic content is not measured target
 throughput, actual Android decoder acceptance, live SteamVR continuity, HDR/DV
 compatibility, persistent settings, or transaction rollback proof.
+## Experimental one-way pressure bitrate reduction (R8/B4, default OFF)
+
+The native consumer accepts `--experimental-pressure-bitrate N` only for an
+eligible ordinary SDR CBR H.264/HEVC direct TCP session (2160×1080, 30–120 Hz),
+with a lower integer target in 5–149 Mbps. It is not enabled by the launcher or
+phone. H2, HDR/10-bit, L4, scaling, center-QP, contrast, CQP and diagnostic modes
+are not eligible. Missing capability means unsupported and leaves the original
+CBR unchanged. Two consecutive same-epoch windows with complete access units
+and sustained successful send-call pressure are required; gaps, standby or
+ownership/epoch changes discard evidence. At most one transition is attempted,
+with idle slots, owner/epoch checks around NVENC, forced headers and IDR, and
+complete local TCP write before reporting `local_idr_sent`. The 1-second
+confirmation bound cannot interrupt a blocking driver call. Uncertain changes
+terminate this consumer rather than claiming success or retrying blindly.
+Independent CPU fixtures cover normal and H2 builds. This is **not** a decoder
+ACK, measured target bitrate, seamless physical SteamVR/Android recovery or
+proven live pressure adaptation; the existing isolated hardware test above
+is a separate reconfiguration fixture. No automatic increase or persistent
+settings are introduced.
+
 ## Device loss and generation ownership
 
 A real D3D removal/hung/reset HRESULT (including the removal reason queried

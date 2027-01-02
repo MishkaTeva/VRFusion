@@ -117,6 +117,96 @@ public class ThermalGovernorTest {
         eq(g5.observe(new ThermalGovernor.Sample(true, 1.1f, true, 460, true, 1001)).level,
                 ThermalGovernor.Level.CRITICAL, "fresh critical still immediate");
 
+        // RED before this fix: one headroom CRITICAL followed by 12 cool
+        // battery-only readings was interpreted as recovery all the way to NORMAL.
+        ThermalGovernor lostH = new ThermalGovernor();
+        eq(lostH.observe(new ThermalGovernor.Sample(true, 1.10f, true, 330, true, 1000)).level,
+                ThermalGovernor.Level.CRITICAL, "headroom critical warning");
+        long at = 1000;
+        for (int i = 0; i < 12; i++) {
+            at += 10000;
+            eq(lostH.observe(new ThermalGovernor.Sample(false, 0f, true, 330, true, at)).level,
+                    ThermalGovernor.Level.CRITICAL, "missing critical headroom cannot recover #" + i);
+        }
+        // The battery never contributed a warning. Fresh headroom alone
+        // suffices to prove each step down even if battery now is unavailable.
+        for (int i = 0; i < 12; i++) {
+            at += 10000;
+            ThermalGovernor.Level expected = i < 3 ? ThermalGovernor.Level.CRITICAL : i < 7 ?
+                    ThermalGovernor.Level.HOT : i < 11 ? ThermalGovernor.Level.WARM : ThermalGovernor.Level.NORMAL;
+            eq(lostH.observe(new ThermalGovernor.Sample(true, 0.4f, false, 0, true, at)).level,
+                    expected, "headroom-only validated recovery #" + i);
+        }
+
+        // Mixed levels: battery was HOT, not CRITICAL, so its omission cannot
+        // prevent the headroom source's CRITICAL -> HOT recovery. But the next
+        // lower step must also have battery exit evidence.
+        ThermalGovernor mixed = new ThermalGovernor();
+        eq(mixed.observe(new ThermalGovernor.Sample(true, 1.10f, true, 440, true, 0)).level,
+                ThermalGovernor.Level.CRITICAL, "critical H, hot battery");
+        at = 0;
+        for (int i = 0; i < 8; i++) {
+            at += 10000;
+            eq(mixed.observe(new ThermalGovernor.Sample(true, 0.4f, false, 0, true, at)).level,
+                    i < 3 ? ThermalGovernor.Level.CRITICAL : ThermalGovernor.Level.HOT,
+                    "lower contributor only blocks its own level #" + i);
+        }
+        for (int i = 0; i < 8; i++) {
+            at += 10000;
+            eq(mixed.observe(new ThermalGovernor.Sample(true, 0.4f, true, 330, true, at)).level,
+                    i < 3 ? ThermalGovernor.Level.HOT : i < 7 ? ThermalGovernor.Level.WARM : ThermalGovernor.Level.NORMAL,
+                    "both sources prove mixed recovery #" + i);
+        }
+
+        // A consecutive WARM enter streak can be assembled from more than
+        // one source: alternately missing each later must not fake 4 cool reads.
+        ThermalGovernor alternating = new ThermalGovernor();
+        eq(alternating.observe(new ThermalGovernor.Sample(true, .8f, false, 0, true, 0)).level,
+                ThermalGovernor.Level.NORMAL, "headroom warm streak 1");
+        eq(alternating.observe(new ThermalGovernor.Sample(false, 0f, true, 420, true, 10000)).level,
+                ThermalGovernor.Level.NORMAL, "battery warm streak 2");
+        eq(alternating.observe(new ThermalGovernor.Sample(false, 0f, true, 420, true, 20000)).level,
+                ThermalGovernor.Level.WARM, "mixed warm streak 3");
+        at = 20000;
+        for (int i = 0; i < 8; i++) {
+            at += 10000;
+            boolean hasH = i % 2 == 0;
+            eq(alternating.observe(new ThermalGovernor.Sample(hasH, .4f, !hasH, 330, true, at)).level,
+                    ThermalGovernor.Level.WARM, "alternating absent contributor #" + i);
+        }
+        for (int i = 0; i < 4; i++) {
+            at += 10000;
+            eq(alternating.observe(new ThermalGovernor.Sample(true, .4f, true, 330, true, at)).level,
+                    i < 3 ? ThermalGovernor.Level.WARM : ThermalGovernor.Level.NORMAL, "mixed warm recovery #" + i);
+        }
+        // A cleared episode must not require a sensor that only contributed
+        // to an older warning; battery-only operation still escalates/recovers.
+        for (int i = 0; i < 3; i++) {
+            at += 10000;
+            eq(alternating.observe(new ThermalGovernor.Sample(false, 0f, true, 420, true, at)).level,
+                    i < 2 ? ThermalGovernor.Level.NORMAL : ThermalGovernor.Level.WARM, "new battery warning #" + i);
+        }
+        for (int i = 0; i < 4; i++) {
+            at += 10000;
+            eq(alternating.observe(new ThermalGovernor.Sample(false, 0f, true, 330, true, at)).level,
+                    i < 3 ? ThermalGovernor.Level.WARM : ThermalGovernor.Level.NORMAL, "battery-only recovery #" + i);
+        }
+        at += 10000;
+        eq(alternating.observe(new ThermalGovernor.Sample(false, 0f, true, 460, true, at)).level,
+                ThermalGovernor.Level.CRITICAL, "battery critical warning");
+        for (int i = 0; i < 12; i++) {
+            at += 10000;
+            eq(alternating.observe(new ThermalGovernor.Sample(true, .4f, false, 0, true, at)).level,
+                    ThermalGovernor.Level.CRITICAL, "missing battery cannot recover #" + i);
+        }
+        // Total sensor loss is still explicitly UNKNOWN (never a stale
+        // critical claim); it empties the warning episode as before.
+        at += 10000;
+        eq(alternating.observe(new ThermalGovernor.Sample(false, 0f, false, 0, true, at)).level,
+                ThermalGovernor.Level.UNKNOWN, "all sensors absent invalidates evidence");
+        eq(alternating.observe(new ThermalGovernor.Sample(true, .4f, false, 0, true, at+10000)).level,
+                ThermalGovernor.Level.NORMAL, "new valid headroom after invalidation");
+
         System.out.println("THERMAL_GOVERNOR_PASS");
     }
 

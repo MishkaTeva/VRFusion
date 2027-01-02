@@ -1,12 +1,12 @@
 // R7 explicit-input advisory floor fit. No device, calibration, persistence or network.
 #include "../../driver_vrfusion/src/floor_contact_fit.h"
+#include "manual_input.h"
 #include <array>
 #include <cmath>
 #include <iomanip>
 #include <iostream>
 #include <limits>
 #include <locale>
-#include <sstream>
 #include <string>
 #include <string_view>
 #ifdef _WIN32
@@ -24,66 +24,14 @@ constexpr std::size_t kMaxTotal=(kMaxRows+1)*(kMaxLine+2);
 constexpr double kMaxCoordinateMetres=1000.0;
 
 // Exact LF or CRLF framing; a trailing partial record is not a measurement.
-enum class Read { Line, End, Invalid };
+namespace parse=vrfusion_diag::manual_input;
+using Read=parse::Read;
 Read readLine(std::istream& input,std::string& line,std::size_t& total){
-    line.clear();
-    for(;;){
-        const int c=input.get();
-        if(c==std::char_traits<char>::eof())
-            return input.eof()&&!input.bad()&&line.empty()?Read::End:Read::Invalid;
-        if(++total>kMaxTotal)return Read::Invalid;
-        if(c=='\n'){
-            if(!line.empty()&&line.back()=='\r')line.pop_back();
-            return Read::Line;
-        }
-        if(line.size()>=kMaxLine||(!line.empty()&&line.back()=='\r')
-                ||(c!='\r'&&(c<0x20||c>0x7e)))return Read::Invalid;
-        line.push_back(static_cast<char>(c));
-    }
+    return parse::read_line(input,line,total,kMaxLine,kMaxTotal);
 }
-
-// Exactly five nonempty fields, separated by one ASCII space.
-bool split(std::string_view line,std::array<std::string_view,5>& fields){
-    std::size_t start=0;
-    for(std::size_t i=0;i<fields.size();++i){
-        std::size_t end=line.find(' ',start);
-        if(i+1==fields.size()){
-            if(end!=std::string_view::npos)return false;
-            end=line.size();
-        }else if(end==std::string_view::npos)return false;
-        if(end<=start||end-start>kMaxToken)return false;
-        fields[i]=line.substr(start,end-start);
-        start=end+1;
-    }
-    return true;
-}
-bool digit(char c){return c>='0'&&c<='9';}
-
-// Same explicit grammar as the local neck diagnostic: decimal and optional
-// exponent only, no NaN/Inf, hex, suffix, partial parse or nonzero underflow.
-bool finiteDecimal(std::string_view token,double& value){
-    if(token.empty())return false;
-    std::size_t i=0,digits=0;
-    bool nonzero=false;
-    if(token[i]=='+'||token[i]=='-')++i;
-    while(i<token.size()&&digit(token[i])){nonzero|=token[i]!='0';++digits;++i;}
-    if(i<token.size()&&token[i]=='.'){
-        ++i;
-        while(i<token.size()&&digit(token[i])){nonzero|=token[i]!='0';++digits;++i;}
-    }
-    if(!digits)return false;
-    if(i<token.size()&&(token[i]=='e'||token[i]=='E')){
-        ++i;
-        if(i<token.size()&&(token[i]=='+'||token[i]=='-'))++i;
-        const auto start=i;
-        while(i<token.size()&&digit(token[i]))++i;
-        if(i==start)return false;
-    }
-    if(i!=token.size())return false;
-    std::istringstream parser{std::string(token)};
-    parser.imbue(std::locale::classic());
-    parser>>std::noskipws>>value;
-    return !parser.fail()&&parser.eof()&&std::isfinite(value)&&(!nonzero||value!=0.0);
+template<std::size_t N>
+bool split(std::string_view line,std::array<std::string_view,N>& fields){
+    return parse::split_exact(line,fields,kMaxToken);
 }
 
 bool readSamples(std::istream& input,std::array<f::FloorContactSample,kMaxRows>& samples,
@@ -99,10 +47,10 @@ bool readSamples(std::istream& input,std::array<f::FloorContactSample,kMaxRows>&
         if(!split(line,fields))return false;
         std::array<double,3> xyz{};
         for(std::size_t i=0;i<xyz.size();++i)
-            if(!finiteDecimal(fields[i],xyz[i])||std::abs(xyz[i])>kMaxCoordinateMetres)return false;
+            if(!parse::finite_decimal(fields[i],xyz[i])||std::abs(xyz[i])>kMaxCoordinateMetres)return false;
         if(fields[3]!="0"&&fields[3]!="1")return false;
         double weight=0.0;
-        if(!finiteDecimal(fields[4],weight)||weight<=0.0||weight>1.0)return false;
+        if(!parse::finite_decimal(fields[4],weight)||weight<=0.0||weight>1.0)return false;
         samples[count++]={{xyz[0],xyz[1],xyz[2]},fields[3]=="1",weight};
     }
 }

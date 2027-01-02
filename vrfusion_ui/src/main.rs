@@ -84,6 +84,7 @@ mod pad_route;
 mod stick_calibration;
 mod stage_telemetry;
 mod adaptive_advice;
+mod vram_history;
 mod present_cadence;
 mod render_timing_evidence;
 mod decoder_activity;
@@ -1235,6 +1236,7 @@ struct VRFusionApp {
     diagnostic_history:diagnostic_snapshot::PcHistory,
     android_local_report:android_local_report_ui::Panel,
     adaptive_advice:adaptive_advice::Card,
+    vram_history:vram_history::History,
     present_cadence:present_cadence::Probe,
     render_timing_evidence:render_timing_evidence::Probe,
     phone_control_trip:phone_control_trip::Panel,
@@ -1429,6 +1431,7 @@ impl VRFusionApp {
             diagnostic_history:diagnostic_snapshot::PcHistory::default(),
             android_local_report:Default::default(),
             adaptive_advice:adaptive_advice::Card::default(),
+            vram_history:vram_history::History::default(),
             present_cadence:present_cadence::Probe::default(),
             render_timing_evidence:render_timing_evidence::Probe::default(),
             phone_control_trip:phone_control_trip::Panel::default(),
@@ -2644,7 +2647,7 @@ impl VRFusionApp {
     }
 
     fn select_tab(&mut self,tab:Tab,pad_current:&mut Option<pad_route::Sample>) {
-        if tab!=Tab::Dashboard{self.lan_route_prep.clear();self.adb_inventory.clear();}
+        if tab!=Tab::Dashboard{self.lan_route_prep.clear();self.adb_inventory.clear();self.vram_history.hide();}
         if self.tab==Tab::Optics && tab!=Tab::Optics {self.h2_preview.reconcile(None);self.profile_recipe.clear();self.appkey_advisory.clear();self.mount_alignment.clear();self.seated_preview.clear();self.lens_fit_manual.clear();self.neck_fit_manual.clear();}
         if self.tab==Tab::Controller&&tab!=Tab::Controller {self.cancel_pad_route(pad_current);self.grip_preview.clear();self.companion_draft.clear();}
         if tab!=Tab::Kinect {self.kinect_select.cancel();self.fbt_desktop.cancel();self.frozen_preview.clear();self.historical_audit.clear(false);self.floor_fit_manual.clear();self.floor_gravity_manual.clear();self.sole_fit_manual.clear();self.twist_fit_manual.clear();}
@@ -3842,6 +3845,7 @@ impl VRFusionApp {
         manual_measurements_ui::purge(&mut self.twist_fit_manual,ctx,twist_fit_manual_ui::id());floor_gravity_manual_ui::purge(&mut self.floor_gravity_manual,ctx);
         if closing || self.preview || self.tab!=Tab::Dashboard { self.adaptive_advice.hide();self.phone_control_trip.clear(); }
         if !ctx.input(|i|i.focused){self.phone_control_trip.clear();}
+        if closing||self.preview||self.tab!=Tab::Dashboard||!ctx.input(|i|i.focused){self.vram_history.hide();}
         let cadence_scope=if !closing&&self.tab==Tab::Dashboard&&ctx.input(|i|i.focused){self.appkey_scene_scope()}else{None};
         self.present_cadence.reconcile(cadence_scope.as_ref(),now);
         self.render_timing_evidence.reconcile(cadence_scope.as_ref(),now);
@@ -4406,6 +4410,7 @@ impl VRFusionApp {
                     self.diagnostic_history.reconcile_for_copy(at,scope,driver);
                     self.diagnostic_history.show_chart(ui,en,at);
                 }
+                diagnostic::catalog_ui(ui,en,!self.preview&&!closing,self.session_outcome.as_ref().and_then(|o|o.diagnostic));
                 self.local_port_probe.ui(ui,!self.preview&&!closing,en);
                 self.firewall_probe.ui(ui,!self.preview&&!closing,en);
                 ui.add_space(9.0);
@@ -4644,6 +4649,13 @@ impl VRFusionApp {
                                         Self::help(ui,if en{"GPU VRAM pressure unavailable (requires fresh telemetry from updated native helper)."}else{"Давление VRAM недоступно (нужна свежая телеметрия обновлённого GPU-помощника)."});
                                     }
                                 }
+                                // Keep opt-in VRAM history alongside native video metrics,
+                                // not ahead of the primary device/phone/video cards.
+                                let (history_at,history_route,history_driver)=self.pc_history_context();
+                                let history_native=history_driver.and_then(|sample|sample.fresh_pc_observation_at(history_at,None))
+                                    .is_some_and(|sample|sample.path==Some(FrameDeliveryPath::NativeGpu));
+                                self.vram_history.ui(ui,en,!self.preview&&!closing&&!update_busy&&ctx.input(|i|i.focused),
+                                    self.owned_stages.as_ref(),history_route,history_native);
                                 if let Some(drops)=st.driver_sample.and_then(|sample|sample.pipe_stale_drops_at_poll(now)){
                                     Self::metric(ui,if en{"Raw stale scene drops (driver run)"}else{"Отброшено старых кадров FFmpeg (за запуск драйвера)"},drops.to_string(),Self::INK);
                                 }
@@ -8371,6 +8383,7 @@ mod tests {
             diagnostic_history:diagnostic_snapshot::PcHistory::default(),
             android_local_report:Default::default(),
             adaptive_advice:adaptive_advice::Card::default(),
+            vram_history:vram_history::History::default(),
             present_cadence:present_cadence::Probe::default(),
             render_timing_evidence:render_timing_evidence::Probe::default(),
             phone_control_trip:phone_control_trip::Panel::default(),

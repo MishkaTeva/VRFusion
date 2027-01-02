@@ -1638,6 +1638,30 @@ class StereoContractTest(unittest.TestCase):
         for fence in ("request.current()", "request!=playbackRouteRequest", "kind!=playbackRouteKind", "diagnosticCopyVisible(playbackRouteCopy)", "LocalDiagnosticExport.playbackRoute(kind)", "copyLocalDiagnostic(value)"):
             self.assertIn(fence,copy)
 
+    def test_android_language_choice_is_idle_only_and_does_not_restart(self):
+        ui = source(ROOT / "app_src/com/vrfusion/tracker/MainActivity.java")
+        service = source(ROOT / "app_src/com/vrfusion/tracker/VRFusionService.java")
+        allowed = java_block(ui, r"\blanguageChoiceAllowed\(\)")
+        for fence in ("activeMainActivity==MainActivity.this", "settingsPanel==this", "settingsDialog==dialog",
+                      "window.getDecorView().hasWindowFocus()", "proximityInteractiveUnlocked()",
+                      "!VRFusionService.trackingBusy()", "VIDEO_REQUESTS.buttonAction(VRFusionService.isServiceActive)==ButtonAction.START",
+                      "!CompanionRole.active()", "h2SurfaceFence==null", "!VIDEO.isQuarantined()", "!UPDATES.busy()",
+                      "worker.connectedPeer==0", "!receivingVideo(SystemClock.elapsedRealtime())"):
+            self.assertIn(fence, allowed)
+        choose = java_block(ui, r"\bchooseLanguage\(UiLanguageChoice choice,Button button\)")
+        self.assertIn("languageChoiceAllowed()&&button.isShown()&&button.getGlobalVisibleRect", choose)
+        self.assertIn("VRFusionService.saveLocalLanguageChoice(MainActivity.this,choice)", choose)
+        save = java_block(service, r"\bsaveLocalLanguageChoice\(Context context, UiLanguageChoice choice\)")
+        self.assertIn("choice==null||trackingBusy()", save)
+        self.assertIn('editor.remove("lang_en")', save)
+        self.assertIn('editor.putBoolean("lang_en",value)', save)
+        for forbidden in ("recreate(", "startVideoReceiver(", "stopVideoReceiver(", "startService(", "stopService(", "langEn=", "setLocale(", "sendUdpToDriver("):
+            self.assertNotIn(forbidden, choose + save)
+        for locale in ("values", "values-ru"):
+            import xml.etree.ElementTree as ET
+            names = {node.attrib.get("name") for node in ET.parse(ROOT / "app_src/res" / locale / "strings.xml").getroot()}
+            self.assertTrue({"ui_language_title", "ui_language_system", "ui_language_english", "ui_language_russian", "ui_language_selected", "ui_language_hint"}.issubset(names))
+
     def test_android_default_geometry_matches_stream(self):
         geometry = driver_geometry()
         text = source(ANDROID)

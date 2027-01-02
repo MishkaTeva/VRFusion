@@ -3,6 +3,10 @@
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
 pub(crate) enum Code { Unknown, AckTimeout, CommandQueueFull, InvalidInput, ResourceBusy, AdbSelectedUnavailable, AdbSelectionAmbiguous, NoNvidiaAdapter, AdapterLuidMismatch, DeviceRemoved, WindowsSleepBias, WindowsPowerClockUnknown, DirectLanUnavailable, VideoPeerReadyRejected, VideoPeerReadyTimeout }
 impl Code {
+    const ALL: [Self; 15] = [Self::Unknown,Self::AckTimeout,Self::CommandQueueFull,Self::InvalidInput,
+        Self::ResourceBusy,Self::AdbSelectedUnavailable,Self::AdbSelectionAmbiguous,Self::WindowsSleepBias,
+        Self::WindowsPowerClockUnknown,Self::DirectLanUnavailable,Self::NoNvidiaAdapter,Self::AdapterLuidMismatch,
+        Self::DeviceRemoved,Self::VideoPeerReadyRejected,Self::VideoPeerReadyTimeout];
     pub fn id(self)->u16{match self{Self::Unknown=>0,Self::AckTimeout=>100,Self::CommandQueueFull=>104,Self::InvalidInput=>106,Self::ResourceBusy=>107,Self::AdbSelectedUnavailable=>110,Self::AdbSelectionAmbiguous=>111,Self::NoNvidiaAdapter=>200,Self::AdapterLuidMismatch=>201,Self::DeviceRemoved=>202,Self::WindowsSleepBias=>112,Self::WindowsPowerClockUnknown=>113,Self::DirectLanUnavailable=>114,Self::VideoPeerReadyRejected=>206,Self::VideoPeerReadyTimeout=>207}}
     pub fn symbol(self)->&'static str{match self{Self::Unknown=>"UNKNOWN",Self::AckTimeout=>"ACK_TIMEOUT",Self::CommandQueueFull=>"COMMAND_QUEUE_FULL",Self::InvalidInput=>"INVALID_INPUT",Self::ResourceBusy=>"RESOURCE_BUSY",Self::AdbSelectedUnavailable=>"ADB_SELECTED_UNAVAILABLE",Self::AdbSelectionAmbiguous=>"ADB_SELECTION_AMBIGUOUS",Self::NoNvidiaAdapter=>"NO_NVIDIA_ADAPTER",Self::AdapterLuidMismatch=>"ADAPTER_LUID_MISMATCH",Self::DeviceRemoved=>"DEVICE_REMOVED",Self::WindowsSleepBias=>"WINDOWS_SLEEP_BIAS",Self::WindowsPowerClockUnknown=>"WINDOWS_POWER_CLOCK_UNKNOWN",Self::DirectLanUnavailable=>"DIRECT_LAN_UNAVAILABLE",Self::VideoPeerReadyRejected=>"VIDEO_PEER_READY_REJECTED",Self::VideoPeerReadyTimeout=>"VIDEO_PEER_READY_TIMEOUT"}}
     /// Only these exact canonical decimal codes may originate in a Start terminal marker.
@@ -55,12 +59,120 @@ impl Code {
         (Self::VideoPeerReadyTimeout,true)=>"No replacement video process was started: confirmation was not received in time. This does not prove a decoder hang. Check the phone and start a fresh session manually.",(Self::VideoPeerReadyTimeout,false)=>"Новый видеопроцесс не запущен: подтверждение не получено вовремя. Это не доказывает зависание декодера. Проверьте телефон и запустите новую сессию вручную.",
     }}
 }
+const MAX_CATALOG_QUERY:usize=64;
+
+fn normalized_search(value:&str)->String{
+    value.to_lowercase().replace(['_', '-'], " ")
+}
+
+/// Static runtime subset only, independent of the live session and its log details.
+fn search_catalog(query:&str)->Vec<Code>{
+    if query.chars().count()>MAX_CATALOG_QUERY{return Vec::new();}
+    let query=query.trim();
+    if query.is_empty(){return Code::ALL.to_vec();}
+    if query.chars().all(|c|c.is_ascii_digit()){
+        return query.parse::<u16>().ok().and_then(|id|Code::ALL.into_iter().find(|code|code.id()==id)).into_iter().collect();
+    }
+    let normalized=normalized_search(query);
+    let words:Vec<_>=normalized.split_whitespace().collect();
+    if words.is_empty(){return Vec::new();}
+    Code::ALL.into_iter().filter(|code|{
+        let fields=normalized_search(&format!("{} {} {} {}",code.id(),code.symbol(),code.label(false),code.label(true)));
+        words.iter().all(|word|fields.contains(word))
+    }).collect()
+}
+
+fn static_catalog_copy(code:Code,en:bool)->String{
+    format!("{} [{}:{}]\n{}",code.label(en),code.symbol(),code.id(),code.hint(en))
+}
+
+pub(super) fn catalog_ui(ui:&mut eframe::egui::Ui,en:bool,copy_allowed:bool,last:Option<Code>){
+    use eframe::egui;
+    use crate::Text;
+    let query_id=ui.make_persistent_id("offline-error-catalog-query");
+    // Search is ephemeral UI state, not a setting, log, or diagnostic observation.
+    egui::CollapsingHeader::new(Text::DiagCatalogTitle.get(en)).id_salt("offline-error-catalog").default_open(false).show(ui,|ui|{
+        ui.small(Text::DiagCatalogHint.get(en));
+        let mut query=ui.ctx().data_mut(|d|d.get_temp::<String>(query_id).unwrap_or_default());
+        ui.add(egui::TextEdit::singleline(&mut query).id(query_id.with("input")).char_limit(MAX_CATALOG_QUERY).hint_text(Text::DiagCatalogSearch.get(en)).desired_width(140.0));
+        ui.horizontal_wrapped(|ui|{
+            if ui.add_enabled(!query.is_empty(),egui::Button::new(Text::DiagCatalogClear.get(en))).clicked(){query.clear();}
+            if let Some(code)=last{
+                if ui.button(Text::DiagCatalogLast.get(en)).clicked(){query=code.id().to_string();}
+            }
+        });
+        let matches=search_catalog(&query);
+        if matches.is_empty(){ui.small(Text::DiagCatalogEmpty.get(en));}
+        else{
+            egui::ScrollArea::vertical().id_salt("offline-error-catalog-list").max_height(230.0).show(ui,|ui|{
+                for code in matches{
+                    ui.push_id(code.id(),|ui|{
+                        ui.label(egui::RichText::new(format!("{} [{}:{}]",code.label(en),code.symbol(),code.id())).strong());
+                        ui.small(code.hint(en));
+                        if ui.add_enabled(copy_allowed,egui::Button::new(Text::DiagCatalogCopy.get(en))).clicked(){
+                            ui.output_mut(|o|o.copied_text=static_catalog_copy(code,en));
+                        }
+                    });
+                    ui.separator();
+                }
+            });
+        }
+        ui.ctx().data_mut(|d|d.insert_temp(query_id,query));
+    });
+}
+
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]fn catalog_exact_codes_and_bilingual_words(){
+        assert_eq!(search_catalog(""),Code::ALL);
+        assert_eq!(search_catalog(" 100 "),vec![Code::AckTimeout]);
+        assert_eq!(search_catalog("0"),vec![Code::Unknown]);
+        assert!(search_catalog("99999").is_empty());
+        assert_eq!(search_catalog("ADB_SELECTED_UNAVAILABLE"),vec![Code::AdbSelectedUnavailable]);
+        assert_eq!(search_catalog("control ack timeout"),vec![Code::AckTimeout]);
+        assert_eq!(search_catalog("ТАЙМАУТ подтверждения"),vec![Code::AckTimeout]);
+        assert_eq!(search_catalog("201 LUID"),vec![Code::AdapterLuidMismatch]);
+        assert!(search_catalog("-_").is_empty());
+        assert!(search_catalog(&"x".repeat(65)).is_empty());
+        assert_eq!(static_catalog_copy(Code::AckTimeout,true),format!("{} [ACK_TIMEOUT:100]\n{}",Code::AckTimeout.label(true),Code::AckTimeout.hint(true)));
+        for (i, code) in Code::ALL.iter().enumerate(){
+            assert_eq!(search_catalog(&code.id().to_string()),vec![*code]);
+            assert!(!Code::ALL[..i].contains(code));
+        }
+    }
+    #[test]fn actual_catalog_clicks_search_and_gate_copy(){
+        use crate::Text;
+        use eframe::egui;
+        let ctx=egui::Context::default();ctx.style_mut(|s|s.animation_time=0.0);
+        let frame=|copy_allowed:bool,events:Vec<egui::Event>|ctx.run(egui::RawInput{focused:true,screen_rect:Some(egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(640.,700.))),events,..Default::default()},|ctx|{
+            egui::CentralPanel::default().show(ctx,|ui|catalog_ui(ui,true,copy_allowed,Some(Code::VideoPeerReadyTimeout)));
+        });
+        let contains=|output:&egui::FullOutput,needle:&str|output.shapes.iter().any(|s|match &s.shape{
+            egui::Shape::Text(t)=>t.galley.text().contains(needle),_=>false,
+        });
+        let click=|label:Text,copy_allowed|{
+            let output=frame(copy_allowed,vec![]);
+            let pos=output.shapes.iter().find_map(|s|match &s.shape{
+                egui::Shape::Text(t) if t.galley.text()==label.get(true)=>Some(t.visual_bounding_rect().center()),_=>None
+            }).expect("actual catalog control visible");
+            let press=|pressed|egui::Event::PointerButton{pos,button:egui::PointerButton::Primary,pressed,modifiers:egui::Modifiers::NONE};
+            assert!(frame(copy_allowed,vec![egui::Event::PointerMoved(pos),press(true)]).platform_output.copied_text.is_empty());
+            frame(copy_allowed,vec![press(false)])
+        };
+        assert!(click(Text::DiagCatalogTitle,true).platform_output.copied_text.is_empty());
+        assert!(click(Text::DiagCatalogLast,true).platform_output.copied_text.is_empty());
+        let result=frame(true,vec![]);
+        assert!(contains(&result,"VIDEO_PEER_READY_TIMEOUT:207"));
+        assert!(!contains(&result,"ACK_TIMEOUT:100"));
+        assert!(click(Text::DiagCatalogCopy,false).platform_output.copied_text.is_empty());
+        assert_eq!(click(Text::DiagCatalogCopy,true).platform_output.copied_text,static_catalog_copy(Code::VideoPeerReadyTimeout,true));
+        assert!(click(Text::DiagCatalogClear,true).platform_output.copied_text.is_empty());
+        assert!(contains(&frame(true,vec![]),"UNKNOWN:0"));
+    }
     #[test]fn runtime_subset_matches_canonical_catalog(){
         let catalog=include_str!("../../tools/diagnostics/error_catalog.json");
-        for code in [Code::Unknown,Code::AckTimeout,Code::CommandQueueFull,Code::InvalidInput,Code::ResourceBusy,Code::AdbSelectedUnavailable,Code::AdbSelectionAmbiguous,Code::NoNvidiaAdapter,Code::AdapterLuidMismatch,Code::DeviceRemoved,Code::WindowsSleepBias,Code::WindowsPowerClockUnknown,Code::DirectLanUnavailable,Code::VideoPeerReadyRejected,Code::VideoPeerReadyTimeout]{
+        for code in Code::ALL{
             let marker=format!("\"code_id\": {},",code.id());
             let entry=catalog.split_once(&marker).unwrap().1.split_once('}').unwrap().0;
             assert!(entry.contains(&format!("\"symbol\": \"{}\"",code.symbol())));

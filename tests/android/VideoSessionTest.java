@@ -44,7 +44,8 @@ public final class VideoSessionTest {
         volatile boolean discontinuityNextFeed;
         volatile int retiredPeers;
         volatile String requestedMime, launchFailure;
-        volatile boolean fastReceiverExit;
+        volatile boolean fastReceiverExit, delayReceiverEntry;
+        final CountDownLatch receiverThreadHeld=new CountDownLatch(1), allowReceiverEntry=new CountDownLatch(1);
         final Error fatalLaunch = new OutOfMemoryError("synthetic worker allocation failure");
         volatile long testTime;
 
@@ -68,6 +69,16 @@ public final class VideoSessionTest {
         @Override Thread newWorkerThread(Runnable task, String threadName) {
             boolean read=threadName.equals("VRFusion-VideoReceiver");
             String failure=launchFailure;
+            if (read && delayReceiverEntry) return new Thread(() -> {
+                // Started Java thread, but the worker has not entered receive()
+                // yet (e.g. scheduled out before the initial cancellation check).
+                receiverThreadHeld.countDown();
+                for (;;) {
+                    try { allowReceiverEntry.await(); break; }
+                    catch (InterruptedException ignored) {}
+                }
+                task.run();
+            },threadName);
             if (read && "receiverFactory".equals(failure))
                 throw new SecurityException("synthetic receiver creation failure");
             if (read && "receiverFactoryNull".equals(failure)) return null;
@@ -84,6 +95,15 @@ public final class VideoSessionTest {
                 @Override public synchronized void start() {
                     try {
                         if (failAfter) {
+                            if (!read) {
+                                // The normal partial-launch fixture asserts a
+                                // socket cleanup, so prove actual receive()
+                                // entry instead of assuming Thread.start()
+                                // means resources were acquired. A separate
+                                // fixture deliberately delays worker entry.
+                                if (delayReceiverEntry) await(receiverThreadHeld,"receiver thread started, entry blocked");
+                                else await(receiving,"receiver actually entered before codec start");
+                            }
                             super.start();
                             if (read) {
                                 // This worker can already be TERMINATED by the time start throws.
@@ -475,6 +495,77 @@ public final class VideoSessionTest {
                 ()->drains[0]++,()->calls[0]>0,()->now[0])==-1&&calls[0]==1&&drains[0]==0,
                 "stop revokes even a successfully held buffer");
     }
+    private static final class DirectInputFake {
+        final byte[] nal={99,0,0,1,0x65,42,99};
+        java.nio.ByteBuffer buffer=java.nio.ByteBuffer.allocate(16);
+        long now, nativeAt=2_000_000L, getAt=4_000_000L, ptsAt=6_000_000L;
+        int polls, gets, ptsCalls, queues, drains;
+        long lastPollUs;
+        boolean stopped, stopOnPoll, stopOnGet, stopOnPts;
+        final VideoSession.DirectInputAdmission admission = new VideoSession.DirectInputAdmission(
+                (us,retry)->{polls++;lastPollUs=us;now=nativeAt;stopped|=stopOnPoll;return 7;},
+                ()->drains++,()->stopped,()->now,
+                slot->{check(slot==7,"exact acquired direct slot");gets++;now=getAt;stopped|=stopOnGet;return buffer;},
+                ()->{ptsCalls++;now=ptsAt;stopped|=stopOnPts;return 1234;},
+                (slot,length,pts,flags)->{
+                    queues++;
+                    check(slot==7&&length==5&&pts==1234&&flags==2,"exact direct queue arguments");
+                    check(buffer.position()==5,"exact direct byte count");
+                    for(int i=0;i<5;i++)check(buffer.get(i)==nal[i+1],"exact NAL bytes");
+                });
+        VideoSession.DirectInputAdmission.Result submit(long budget) {
+            return admission.submit(0,budget,nal,1,5,2);
+        }
+    }
+
+    /** The production direct-NAL adapter (including retrieval, actual byte
+     * copy, PTS and queue), driven by a deterministic vendor/clock fixture. */
+    private static void boundedDirectNalQueue() {
+        for (long budget : new long[]{20_000_000L,50_000_000L,250_000_000L}) {
+            for(long delta : new long[]{-1L,0L,1L}) {
+                DirectInputFake afterCopy=new DirectInputFake();
+                afterCopy.buffer.position(5);afterCopy.buffer.limit(8);
+                afterCopy.ptsAt=budget+delta;
+                check(afterCopy.submit(budget)==(delta<0?VideoSession.DirectInputAdmission.Result.QUEUED:
+                        VideoSession.DirectInputAdmission.Result.TIMEOUT),"direct final deadline delta="+delta);
+                check(afterCopy.polls==1&&afterCopy.gets==1&&afterCopy.ptsCalls==1&&afterCopy.drains==0
+                        &&afterCopy.buffer.position()==5&&afterCopy.queues==(delta<0?1:0),
+                        "copy or PTS may exhaust the original budget; never queue late");
+                DirectInputFake afterGet=new DirectInputFake();
+                afterGet.getAt=budget+delta; afterGet.ptsAt=afterGet.getAt;
+                check(afterGet.submit(budget)==(delta<0?VideoSession.DirectInputAdmission.Result.QUEUED:
+                        VideoSession.DirectInputAdmission.Result.TIMEOUT),"direct get deadline delta="+delta);
+                check(afterGet.gets==1&&afterGet.ptsCalls==(delta<0?1:0)&&afterGet.queues==(delta<0?1:0)
+                        &&afterGet.buffer.position()==(delta<0?5:0),"expired getInputBuffer cannot copy or queue");
+                DirectInputFake afterNative=new DirectInputFake();
+                afterNative.nativeAt=budget+delta;afterNative.getAt=afterNative.ptsAt=afterNative.nativeAt;
+                check(afterNative.submit(budget)==(delta<0?VideoSession.DirectInputAdmission.Result.QUEUED:
+                        VideoSession.DirectInputAdmission.Result.TIMEOUT),"direct native deadline delta="+delta);
+                check(afterNative.gets==(delta<0?1:0)&&afterNative.queues==(delta<0?1:0),"late slot cannot enter copy");
+            }
+        }
+        DirectInputFake oldStart=new DirectInputFake();oldStart.now=19_000_000L;oldStart.nativeAt=20_000_000L;
+        check(oldStart.submit(20_000_000L)==VideoSession.DirectInputAdmission.Result.TIMEOUT&&oldStart.lastPollUs==1000
+                &&oldStart.queues==0&&oldStart.gets==0,"do not reset admission start just before dequeue");
+        DirectInputFake getRegression=new DirectInputFake();getRegression.getAt=getRegression.nativeAt-1;
+        check(getRegression.submit(20_000_000L)==VideoSession.DirectInputAdmission.Result.TIMEOUT
+                &&getRegression.ptsCalls==0&&getRegression.queues==0,"get clock regression fails closed");
+        DirectInputFake ptsRegression=new DirectInputFake();ptsRegression.ptsAt=ptsRegression.getAt-1;
+        check(ptsRegression.submit(20_000_000L)==VideoSession.DirectInputAdmission.Result.TIMEOUT
+                &&ptsRegression.queues==0,"post-copy high-water clock regression fails closed");
+        for(boolean noBuffer:new boolean[]{false,true}) {
+            DirectInputFake capacity=new DirectInputFake();capacity.buffer=noBuffer?null:java.nio.ByteBuffer.allocate(4);
+            check(capacity.submit(20_000_000L)==VideoSession.DirectInputAdmission.Result.CAPACITY
+                    &&capacity.gets==1&&capacity.ptsCalls==0&&capacity.queues==0,"held slot requires actual NAL capacity");
+        }
+        for(int phase=0;phase<3;phase++) {
+            DirectInputFake stop=new DirectInputFake();stop.stopOnPoll=phase==0;stop.stopOnGet=phase==1;stop.stopOnPts=phase==2;
+            check(stop.submit(20_000_000L)==VideoSession.DirectInputAdmission.Result.STOPPED
+                    &&stop.queues==0&&stop.gets==(phase==0?0:1)&&stop.ptsCalls==(phase==2?1:0),
+                    "Stop at native/get/PTS suppresses direct queue phase="+phase);
+        }
+    }
+
     private static void boundedCompleteAuInput() {
         final long budget=VideoSession.DIRECT_NORMAL_INPUT_NS;
         long[] now={0};int[] calls={0},drains={0};
@@ -779,6 +870,38 @@ public final class VideoSessionTest {
             old.resume.countDown();
             gate.stop(old);gate.stop(b);gate.stop(c);
             if(c.opens!=0){await(c.closed,"newest cleanup");awaitIdleGate(gate);check(gate.diagnosticAvailable(),"no duplicate account");}
+        }
+    }
+
+    private static void cancelledBeforeReceiverEntry(boolean failRelease) throws Exception {
+        VideoSession.Gate gate=new VideoSession.Gate();List<String> events=log();
+        Fake old=new Fake("beforeReceive",VideoSession.AVC,"release",events);
+        old.delayReceiverEntry=true;old.launchFailure="codecStartedThenThrows";old.failRelease=failRelease;
+        Fake next=new Fake("afterReceive",VideoSession.HEVC,"",events);
+        try {
+            gate.start(old);
+            await(old.receiverThreadHeld,"receiver Java thread started");
+            await(old.held,"old codec owns its release");
+            check(old.stopped()&&old.receiving.getCount()==1&&old.rxExit.getCount()==1,
+                    "cancelled worker has not entered receive or acquired a socket");
+            gate.start(next);
+            old.resume.countDown();await(old.closed,"old codec cleanup");
+            check(!gate.diagnosticAvailable()&&!gate.isQuarantined()&&next.opens==0,
+                    "delayed started thread must still retire before replacement/quarantine");
+            old.allowReceiverEntry.countDown();
+            if(failRelease){
+                awaitIdleGate(gate);
+                check(gate.isQuarantined()&&next.stopped()&&next.opens==0,"unknown codec cleanup still quarantines");
+            }else{
+                await(next.created,"replacement after cancelled-before-receive worker retires");
+                check(next.opens==1&&events.indexOf("afterReceive:open:video/hevc")>events.indexOf("beforeReceive:released"),
+                        "one replacement and actual codec release first");
+            }
+            check(old.receiving.getCount()==1&&old.rxExit.getCount()==1&&!events.contains("beforeReceive:rxExit"),
+                    "receiver that never entered cannot fabricate a physical cleanup receipt");
+        }finally{
+            old.resume.countDown();old.allowReceiverEntry.countDown();gate.stop(old);gate.stop(next);
+            if(next.opens!=0){await(next.closed,"replacement cleanup");awaitIdleGate(gate);check(gate.diagnosticAvailable(),"gate reusable");}
         }
     }
 
@@ -1654,7 +1777,8 @@ public final class VideoSessionTest {
                 firstPeerProfileChange();
                 connectRefreshesPreferredMime();
                 boundedStartupInput();
-        boundedCompleteAuInput();
+                boundedDirectNalQueue();
+                boundedCompleteAuInput();
                 transientRecovery();
                 directTransientRecovery(false);
                 directTransientRecovery(true);
@@ -1670,6 +1794,8 @@ public final class VideoSessionTest {
                 partiallyStartedLaunchFailure(false,false);
                 partiallyStartedLaunchFailure(true,false);
                 partiallyStartedLaunchFailure(true,true);
+                cancelledBeforeReceiverEntry(false);
+                cancelledBeforeReceiverEntry(true);
                 launchFailureInterruptRejected();
                 for (String phase : Arrays.asList("configure","input","output","stop","release","socketClose")) stall(phase);
                 uncertainRelease();

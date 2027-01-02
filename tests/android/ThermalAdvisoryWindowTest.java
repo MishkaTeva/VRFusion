@@ -100,6 +100,26 @@ public final class ThermalAdvisoryWindowTest {
         eq(categorical.observe(s(65_008,false,null,460,osSevere),65_008),ThermalAdvisoryWindow.Advice.CRITICAL);
         eq(categorical.observe(s(65_009,true,1.2f,320,osSevere),65_009),ThermalAdvisoryWindow.Advice.CRITICAL);
         eq(categorical.observe(s(65_010,true,1.2f,460,PowerDiagnostics.Thermal.SHUTDOWN),65_010),ThermalAdvisoryWindow.Advice.OS_CRITICAL);
+        // Actual dialog observer: missing headroom must not turn a verified
+        // headroom critical result into NORMAL based on a cool battery alone.
+        ThermalAdvisoryWindow sourceLoss = new ThermalAdvisoryWindow();
+        eq(sourceLoss.observe(s(0,true,1.1f,330,none),0),ThermalAdvisoryWindow.Advice.CRITICAL);
+        long at=0;
+        for(int i=0;i<12;i++){
+            at+=10000;
+            eq(sourceLoss.observe(s(at,true,Float.NaN,330,none),at),ThermalAdvisoryWindow.Advice.CRITICAL);
+        }
+        // Once the original source is available, real consecutive recovery
+        // reads can lower the advice. No extra sample/poll is requested.
+        for(int i=0;i<12;i++){
+            at+=10000;
+            ThermalAdvisoryWindow.Advice expected=i<3?ThermalAdvisoryWindow.Advice.CRITICAL:i<7?
+                    ThermalAdvisoryWindow.Advice.HOT:i<11?ThermalAdvisoryWindow.Advice.WARM:ThermalAdvisoryWindow.Advice.NORMAL;
+            eq(sourceLoss.observe(s(at,true,.4f,absent,none),at),expected);
+        }
+        eq(sourceLoss.observe(s(at+10000,true,null,460,none),at+10000),ThermalAdvisoryWindow.Advice.CRITICAL);
+        eq(sourceLoss.observe(s(at+20000,true,null,absent,none),at+20000),ThermalAdvisoryWindow.Advice.UNKNOWN);
+        eq(sourceLoss.observe(s(at+50000,true,.4f,absent,none),at+50000),pending);
         System.out.println("THERMAL_ADVISORY_WINDOW_PASS");
     }
 }

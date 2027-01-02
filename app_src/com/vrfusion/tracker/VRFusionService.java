@@ -366,9 +366,27 @@ public class VRFusionService extends Service implements SensorEventListener {
         return !"ru".equals(java.util.Locale.getDefault().getLanguage());
     }
 
+    static UiLanguageChoice savedLanguageChoice(Context context) {
+        android.content.SharedPreferences prefs = context.getSharedPreferences("vr_settings", MODE_PRIVATE);
+        try {
+            return UiLanguageChoice.fromStored(prefs.contains("lang_en") ? prefs.getBoolean("lang_en", false) : null);
+        } catch (ClassCastException invalidLegacyValue) {
+            return UiLanguageChoice.SYSTEM;
+        }
+    }
+
     static void loadLanguage(Context context) {
-        langEn = context.getSharedPreferences("vr_settings", MODE_PRIVATE)
-                .getBoolean("lang_en", languageDefault());
+        langEn = savedLanguageChoice(context).english(languageDefault());
+    }
+
+    /** Local choice affects the next opening; no active service or global locale mutation. */
+    static boolean saveLocalLanguageChoice(Context context, UiLanguageChoice choice) {
+        if (choice == null || trackingBusy()) return false;
+        android.content.SharedPreferences.Editor editor = context.getSharedPreferences("vr_settings", MODE_PRIVATE).edit();
+        Boolean value = choice.storedValue();
+        if (value == null) editor.remove("lang_en"); else editor.putBoolean("lang_en", value);
+        editor.apply();
+        return true;
     }
     public static volatile VRFusionService activeService = null;
     private static final VideoSession.RecenterRequest staticNeedRecenter = new VideoSession.RecenterRequest();

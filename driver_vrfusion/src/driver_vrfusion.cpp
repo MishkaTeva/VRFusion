@@ -57,6 +57,8 @@
 #include "latency_alignment.h"
 #include "chest_pitch_guard.h"
 #include "coupled_hands_guard.h"
+#include "fbt_leg_kinematics.h"
+#include "throw_velocity_history.h"
 #include "torso_collision_guard.h"
 #include "thread_worker_schedule_win.h"
 #include "chair_sit_guard.h"
@@ -1274,6 +1276,8 @@ static std::atomic<bool>  g_optInTorsoCollisionGuard{ false }; // P1: opt_in_tor
 static std::atomic<bool>  g_optInThreadPriority{ false };      // L2: opt_in_thread_priority_v1
 static std::atomic<bool>  g_optInChairSitGuard{ false };       // P2: opt_in_chair_sit_guard_v1
 static std::atomic<bool>  g_optInRadarHaptic{ false };         // R3: opt_in_radar_haptic_v1
+static std::atomic<bool>  g_optInFootLock{ false };            // A4/D4: opt_in_foot_lock_v1
+static std::atomic<bool>  g_optInThrowVelocity{ false };       // R2/U2: opt_in_throw_velocity_history_v1
 static KinectTiltMailbox g_kinectTiltMailbox;
 static std::mutex g_hmdYawCorrectionMutex;
 static std::atomic<float> g_hmdYawCorrectionRad{ 0.0f };
@@ -2111,6 +2115,7 @@ public:
 
         m_hasPrevInput = false;
         m_inputRetry.Reset();
+        ResetThrowHistory();
         m_activated = true;
         return VRInitError_None;
     }
@@ -2123,6 +2128,7 @@ public:
         m_haptic = k_ulInvalidInputComponentHandle;
         m_hasPrevInput = false;
         m_inputRetry.Reset();
+        ResetThrowHistory();
     }
 
     void EnterStandby() override {}
@@ -2143,6 +2149,7 @@ public:
 
         std::lock_guard<std::mutex> lk(m_mutex);
         m_interp.FillPose(pose);
+        ApplyReleaseHoldLocked(pose, GetTickCount64());
         return pose;
     }
 
@@ -2150,33 +2157,181 @@ public:
         std::lock_guard<std::mutex> lk(m_mutex);
         vr::HmdQuaternion_t q = m_interp.currQuat;
         m_interp.OnKinectSample(x, y, z, q, false, true, 11.0f);
+        BumpThrowEpochLocked();
     }
 
-    void UpdatePose(float x, float y, float z, float qw, float qx, float qy, float qz, bool isInferred = false) {
+    void UpdatePose(float x, float y, float z, float qw, float qx, float qy, float qz, bool isInferred = false, uint64_t sampleMs = 0) {
         std::lock_guard<std::mutex> lk(m_mutex);
+        const bool wasInitialized = m_interp.initialized;
+        const int prevOutlierFrames = m_interp.outlierFrames;
         vr::HmdQuaternion_t q = { (double)qw, (double)qx, (double)qy, (double)qz };
-        m_interp.OnKinectSample(x, y, z, q, isInferred, true, 11.0f);
+        const bool accepted = m_interp.OnKinectSample(x, y, z, q, isInferred, true, 11.0f);
+        if (!g_optInThrowVelocity.load(std::memory_order_relaxed)) {
+            if (m_throwHistory.Size() > 0 || m_hasReleaseHold || m_throwHasBaseline || m_throwLastSeenSampleMs > 0)
+                BumpThrowEpochLocked();
+            return;
+        }
+        if (sampleMs == 0) {
+            BumpThrowEpochLocked();
+            return;
+        }
+        if (isInferred) {
+            m_throwHistory.Observe(true, m_throwEpoch, sampleMs, {}, false);
+            ClearReleaseHoldLocked();
+            m_throwHasBaseline = false;
+            m_throwPrevSampleMs = 0;
+            if (sampleMs > m_throwLastSeenSampleMs) m_throwLastSeenSampleMs = sampleMs;
+        } else if (!accepted) {
+            // Benign sub-12ms burst leaves holdRotVel false; still fault on regressing sampleMs.
+            if (wasInitialized && !m_interp.holdRotVel) {
+                if (m_throwLastSeenSampleMs > 0 && sampleMs < m_throwLastSeenSampleMs) {
+                    m_throwHistory.Observe(true, m_throwEpoch, sampleMs, {}, false);
+                    ClearReleaseHoldLocked();
+                    m_throwHasBaseline = false;
+                    m_throwPrevSampleMs = 0;
+                }
+                return;
+            }
+            m_throwHistory.Observe(true, m_throwEpoch, sampleMs, {}, false);
+            ClearReleaseHoldLocked();
+            m_throwHasBaseline = false;
+            m_throwPrevSampleMs = 0;
+            if (sampleMs > m_throwLastSeenSampleMs) m_throwLastSeenSampleMs = sampleMs;
+        } else if (!wasInitialized || prevOutlierFrames > 0 || m_interp.holdRotVel || !m_throwHasBaseline) {
+            // First clean measured frame after init, outlier, inferred, hold, unstable room,
+            // or Reset() (dt>0.25s / relocation) re-establishes baseline only.
+            // A prior clean init's holdRotVel is cleared by m_throwHasBaseline tracking.
+            BumpThrowEpochLocked();
+            m_throwHasBaseline = true;
+            m_throwPrevPos[0] = x;
+            m_throwPrevPos[1] = y;
+            m_throwPrevPos[2] = z;
+            m_throwPrevAt = m_interp.tCurr;
+            m_throwPrevSampleMs = sampleMs;
+            m_throwLastSeenSampleMs = sampleMs;
+        } else {
+            if (m_throwLastSeenSampleMs > 0 && sampleMs < m_throwLastSeenSampleMs) {
+                m_throwHistory.Observe(true, m_throwEpoch, sampleMs, {}, false);
+                ClearReleaseHoldLocked();
+                m_throwHasBaseline = false;
+                m_throwPrevSampleMs = 0;
+                return;
+            }
+            if (sampleMs == m_throwPrevSampleMs) return;
+            const float dt = std::chrono::duration<float>(m_interp.tCurr - m_throwPrevAt).count();
+            if (!std::isfinite(dt) || dt > 0.25f) {
+                BumpThrowEpochLocked();
+                m_throwHasBaseline = true;
+                m_throwPrevPos[0] = x;
+                m_throwPrevPos[1] = y;
+                m_throwPrevPos[2] = z;
+                m_throwPrevAt = m_interp.tCurr;
+                m_throwPrevSampleMs = sampleMs;
+                m_throwLastSeenSampleMs = sampleMs;
+                return;
+            }
+            if (dt < 0.012f) return;
+            const double vx = (static_cast<double>(x) - static_cast<double>(m_throwPrevPos[0])) / static_cast<double>(dt);
+            const double vy = (static_cast<double>(y) - static_cast<double>(m_throwPrevPos[1])) / static_cast<double>(dt);
+            const double vz = (static_cast<double>(z) - static_cast<double>(m_throwPrevPos[2])) / static_cast<double>(dt);
+            const bool ok = m_throwHistory.Observe(true, m_throwEpoch, sampleMs, {vx, vy, vz}, true);
+            if (ok) {
+                m_throwPrevPos[0] = x;
+                m_throwPrevPos[1] = y;
+                m_throwPrevPos[2] = z;
+                m_throwPrevAt = m_interp.tCurr;
+                m_throwPrevSampleMs = sampleMs;
+                m_throwLastSeenSampleMs = sampleMs;
+            } else if (m_throwHistory.Size() == 0) {
+                ClearReleaseHoldLocked();
+                m_throwHasBaseline = false;
+                m_throwPrevSampleMs = 0;
+                if (sampleMs > m_throwLastSeenSampleMs) m_throwLastSeenSampleMs = sampleMs;
+            }
+        }
     }
 
     void HoldPoseZeroVel() {
         std::lock_guard<std::mutex> lk(m_mutex);
         m_interp.ZeroVelocity();
+        BumpThrowEpochLocked();
     }
 
     void RebaseSmoothingMode() {
         std::lock_guard<std::mutex> lk(m_mutex);
         m_interp.HoldPublishedAndInvalidateBaseline();
+        BumpThrowEpochLocked();
     }
 
     void InvalidatePoseBaseline() {
         std::lock_guard<std::mutex> lk(m_mutex);
         m_interp.initialized=false;m_interp.outlierFrames=0;m_interp.ZeroVelocity();
+        BumpThrowEpochLocked();
     }
     void ResetPose(float x, float y, float z, float qw, float qx, float qy, float qz) {
         std::lock_guard<std::mutex> lk(m_mutex);
         if(!m_interp.Reset(x,y,z,{double(qw),double(qx),double(qy),double(qz)})) {
             m_interp.initialized=false;m_interp.outlierFrames=0;m_interp.ZeroVelocity();
         }
+        BumpThrowEpochLocked();
+    }
+    void ClearReleaseHoldLocked() {
+        m_hasReleaseHold = false;
+        m_releaseVel = {};
+        m_releaseAtMs = 0;
+        m_releaseEpoch = 0;
+    }
+    void BumpThrowEpochLocked() {
+        if (++m_throwEpoch == 0) m_throwEpoch = 1;
+        m_throwHistory.Reset();
+        ClearReleaseHoldLocked();
+        m_throwHasBaseline = false;
+        m_throwPrevSampleMs = 0;
+        m_throwLastSeenSampleMs = 0;
+        m_throwPrevPos[0] = m_throwPrevPos[1] = m_throwPrevPos[2] = 0.0f;
+        m_throwPrevAt = {};
+    }
+    void ResetThrowHistory() {
+        std::lock_guard<std::mutex> lk(m_mutex);
+        BumpThrowEpochLocked();
+    }
+    void HandleGripEdge(bool gripPressed, bool gripReleased, uint64_t nowMs) {
+        std::lock_guard<std::mutex> lk(m_mutex);
+        if (!g_optInThrowVelocity.load(std::memory_order_relaxed)) {
+            if (m_throwHistory.Size() > 0 || m_hasReleaseHold || m_throwHasBaseline || m_throwLastSeenSampleMs > 0)
+                BumpThrowEpochLocked();
+            return;
+        }
+        if (gripPressed) {
+            ClearReleaseHoldLocked();
+            return;
+        }
+        if (gripReleased) {
+            const auto est = m_throwHistory.EstimateRelease(true, m_throwEpoch, nowMs);
+            if (est.valid) {
+                m_hasReleaseHold = true;
+                m_releaseVel = est.velocity;
+                m_releaseAtMs = nowMs;
+                m_releaseEpoch = m_throwEpoch;
+            } else {
+                ClearReleaseHoldLocked();
+            }
+        }
+    }
+    void ApplyReleaseHoldLocked(vr::DriverPose_t& pose, uint64_t nowMs) {
+        if (!g_optInThrowVelocity.load(std::memory_order_relaxed)) {
+            if (m_throwHistory.Size() > 0 || m_hasReleaseHold || m_throwHasBaseline || m_throwLastSeenSampleMs > 0)
+                BumpThrowEpochLocked();
+            return;
+        }
+        if (!m_hasReleaseHold) return;
+        if (m_releaseEpoch != m_throwEpoch || nowMs < m_releaseAtMs || (nowMs - m_releaseAtMs) >= kReleaseHoldMs) {
+            ClearReleaseHoldLocked();
+            return;
+        }
+        pose.vecVelocity[0] = m_releaseVel.x;
+        pose.vecVelocity[1] = m_releaseVel.y;
+        pose.vecVelocity[2] = m_releaseVel.z;
     }
 
     bool UpdateFromXInput(const XINPUT_STATE& physicalState, const PadMapping& mapping, bool isLeft, int slot,bool forceLifecycle=false) {
@@ -2186,6 +2341,7 @@ public:
         if (!vrinput) {
             m_hasPrevInput = false;
             m_inputRetry.Reset();
+            if (g_optInThrowVelocity.load(std::memory_order_relaxed)) ResetThrowHistory();
             return false;
         }
 
@@ -2194,6 +2350,10 @@ public:
         const XINPUT_STATE neutral{};
         const XINPUT_STATE& state = slot < 0 ? neutral : physicalState;
         const uint64_t mapVer = mapping.version;
+        const bool routeLostOrChanged = slot < 0 || (m_hasPrevInput && (slot != m_prevInputSlot || mapVer != m_prevMapVersion));
+        if (g_optInThrowVelocity.load(std::memory_order_relaxed) && routeLostOrChanged) {
+            ResetThrowHistory();
+        }
         const bool lifecycleForce = forceLifecycle || !m_hasPrevInput || slot != m_prevInputSlot;
         const auto& pad = state.Gamepad;
         const auto& previous = m_prevInput.Gamepad;
@@ -2210,6 +2370,9 @@ public:
         const float trig=mapped.trig,sx=mapped.sx,sy=mapped.sy;
         const bool grip=mapped.grip,bA=mapped.bA,bB=mapped.bB,sys=mapped.sys;
         const bool joyClick=mapped.joyClick,joyTouch=mapped.joyTouch;
+        const bool samePad = m_hasPrevInput && slot >= 0 && slot == m_prevInputSlot && mapVer == m_prevMapVersion;
+        const bool gripReleased = samePad && m_prevGrip && !grip;
+        const bool gripPressed = !m_prevGrip && grip && slot >= 0;
         double now = 0.0;
         vrfusion::InputPublishBatch batch;
         const auto setBool = [&](VRInputComponentHandle_t handle, bool value) {
@@ -2288,7 +2451,15 @@ public:
         m_prevMapVersion = mapVer;
         m_hasPrevInput = true;
         m_lastInputSucceeded=batch.Succeeded();
-        m_inputRetry.Complete(m_lastInputSucceeded, GetTickCount64());
+        const uint64_t edgeNowMs = GetTickCount64();
+        m_inputRetry.Complete(m_lastInputSucceeded, edgeNowMs);
+        if (g_optInThrowVelocity.load(std::memory_order_relaxed) && (gripPressed || gripReleased)) {
+            if (m_lastInputSucceeded) {
+                HandleGripEdge(gripPressed, gripReleased, edgeNowMs);
+            } else {
+                ResetThrowHistory();
+            }
+        }
         return m_lastInputSucceeded;
     }
 
@@ -2304,6 +2475,18 @@ private:
     std::atomic<bool> m_activated{false};
     std::mutex m_mutex;
     PoseInterpolator m_interp;
+    static constexpr uint64_t kReleaseHoldMs = 60;
+    vrfusion_fbt::ThrowVelocityHistory m_throwHistory;
+    uint64_t m_throwEpoch = 1;
+    bool m_hasReleaseHold = false;
+    vrfusion_fbt::VelVec3d m_releaseVel{};
+    uint64_t m_releaseAtMs = 0;
+    uint64_t m_releaseEpoch = 0;
+    bool m_throwHasBaseline = false;
+    uint64_t m_throwPrevSampleMs = 0;
+    uint64_t m_throwLastSeenSampleMs = 0;
+    float m_throwPrevPos[3] = {0.0f, 0.0f, 0.0f};
+    decltype(m_interp.tCurr) m_throwPrevAt{};
     std::mutex m_inputMutex; // Input component handles and cache; also held during activation.
     VRInputComponentHandle_t m_trigger = 0, m_triggerTouch = 0, m_grip = 0, m_gripTouch = 0;
     VRInputComponentHandle_t m_btnA = 0, m_btnATouch = 0, m_btnB = 0, m_btnBTouch = 0, m_system = 0, m_systemTouch = 0;
@@ -2406,6 +2589,7 @@ public:
     void UpdateMeasuredLeg(uint64_t frameMs, bool measured, float x, float y, float z,
                            const vr::HmdQuaternion_t& q, bool placementChanged=false, bool xyzStrict=false) {
         std::lock_guard<std::mutex> lk(m_mutex);
+        if(!AcceptPoseReceipt(frameMs,measured,xyzStrict)) return;
         if(m_xyzStrict!=xyzStrict || placementChanged || !measured) m_xyzLastMeasured=0;
         m_xyzStrict=xyzStrict;
         if (placementChanged) m_leg.Clear(); // Never extrapolate a user placement change as body motion.
@@ -2992,6 +3176,8 @@ static void LoadOptionalGuardSettings() {
     g_optInThreadPriority.store(readBool("opt_in_thread_priority_v1"), std::memory_order_relaxed);
     g_optInChairSitGuard.store(readBool("opt_in_chair_sit_guard_v1"), std::memory_order_relaxed);
     g_optInRadarHaptic.store(readBool("opt_in_radar_haptic_v1"), std::memory_order_relaxed);
+    g_optInFootLock.store(readBool("opt_in_foot_lock_v1"), std::memory_order_relaxed);
+    g_optInThrowVelocity.store(readBool("opt_in_throw_velocity_history_v1"), std::memory_order_relaxed);
 }
 static HANDLE             g_hKinectSkelEvent = nullptr;
 
@@ -3359,6 +3545,62 @@ struct KinectSdkOpenApi {
     void Shutdown(Handle sensor){ObserveKinectSdkVoid(SdkPhase::Shutdown,[&]{sensor->NuiShutdown();});}
     void Release(Handle sensor){ObserveKinectSdkVoid(SdkPhase::Release,[&]{sensor->Release();});}
 };
+static bool ComputeAutoTiltMidAngleDeg(
+    bool seated,
+    bool headTracked, float headY, float headZ,
+    bool lfootTracked, float lfootY,
+    bool rfootTracked, float rfootY,
+    bool lkneeTracked, float lkneeY,
+    bool rkneeTracked, float rkneeY,
+    bool hipTracked, float hipY,
+    float& outMidAngleDeg) {
+    if (seated || !headTracked || !std::isfinite(headY) || !std::isfinite(headZ)) return false;
+    if (headZ < 0.8f || headZ > 4.8f) return false;
+    float footY = 0.0f;
+    const bool lfOk = lfootTracked && std::isfinite(lfootY);
+    const bool rfOk = rfootTracked && std::isfinite(rfootY);
+    const bool lkOk = lkneeTracked && std::isfinite(lkneeY);
+    const bool rkOk = rkneeTracked && std::isfinite(rkneeY);
+    if (lfOk || rfOk) {
+        footY = (lfOk && rfOk) ? (std::min)(lfootY, rfootY) : (lfOk ? lfootY : rfootY);
+    } else if (lkOk || rkOk) {
+        const float lowestKneeY = (lkOk && rkOk) ? (std::min)(lkneeY, rkneeY) : (lkOk ? lkneeY : rkneeY);
+        footY = lowestKneeY - 0.45f;
+    } else if (hipTracked && std::isfinite(hipY)) {
+        footY = hipY - 0.85f;
+    } else {
+        return false;
+    }
+    const float midY = (headY + footY) * 0.5f;
+    const float angleDeg = std::atan2(midY, headZ) * 57.29578f;
+    if (!std::isfinite(angleDeg)) return false;
+    outMidAngleDeg = angleDeg;
+    return true;
+}
+static void SynthesizeFallbackPelvF(
+    bool hasValidPelvF, const float prevPelvF[3],
+    float hmdUnitX, float hmdUnitZ,
+    float& outFx, float& outFy, float& outFz) {
+    if (!hasValidPelvF) {
+        const float hLen = std::hypot(hmdUnitX, hmdUnitZ);
+        if (std::isfinite(hLen) && hLen > 1e-4f) {
+            outFx = hmdUnitX / hLen; outFy = 0.0f; outFz = hmdUnitZ / hLen;
+        } else {
+            outFx = 0.0f; outFy = 0.0f; outFz = -1.0f;
+        }
+        return;
+    }
+    outFx = prevPelvF[0] * 0.7f + hmdUnitX * 0.3f;
+    outFy = prevPelvF[1] * 0.7f;
+    outFz = prevPelvF[2] * 0.7f + hmdUnitZ * 0.3f;
+    const float pLen = std::sqrt(outFx * outFx + outFy * outFy + outFz * outFz);
+    if (std::isfinite(pLen) && pLen > 1e-4f) {
+        outFx /= pLen; outFy /= pLen; outFz /= pLen;
+    } else {
+        outFx = 0.0f; outFy = 0.0f; outFz = -1.0f;
+    }
+}
+// End pure tracking helpers.
 static void KinectThread() {
     vrfusion::KinectDiagnostic skeletonDiag;
     skeletonDiag.init=vrfusion::KinectInit::Starting;PublishKinectDiagnostic(skeletonDiag);
@@ -3510,6 +3752,7 @@ static void KinectThread() {
     vrfusion_fbt::CoupledHandsGuard coupledHandsGuard;
     vrfusion_fbt::ChairSitSessionTracker chairSitSession;
     vrfusion_fbt::GuardRoomEpoch guardRoomEpoch;
+    vrfusion_fbt::LegKinematicsGuard legKinematicsGuard;
     const auto resetChairSit = [&]() { chairSitSession.Reset(); };
     vrfusion::FbtProfile lastProfile{};
     vrfusion::FbtOffsets lastOffsets{};
@@ -3523,6 +3766,9 @@ static void KinectThread() {
         coupledHandsGuard.Reset();
         resetChairSit();
         guardRoomEpoch.Reset();
+        legKinematicsGuard.Reset();
+        if (g_ctrlLeft) g_ctrlLeft->ResetThrowHistory();
+        if (g_ctrlRight) g_ctrlRight->ResetThrowHistory();
         // Keep controller input and phone orientation available, but don't
         // continue moving or reporting body trackers on stale Kinect poses.
         const bool wasTracked=g_kinectTracking.exchange(false);
@@ -3577,6 +3823,7 @@ static void KinectThread() {
     vr::HmdQuaternion_t s_validWaistQ{ 1.0, 0.0, 0.0, 0.0 };
     vr::HmdQuaternion_t s_validChestQ{ 1.0, 0.0, 0.0, 0.0 };
     std::array<FwdUpRollMemory,16> jointRollMemory{}; // controllers, elbows, feet, knees, proximal
+    std::array<FwdUpRollMemory,6> ikLegRollMemory{}; // IK-only: [0..1] feet, [2..3] knees, [4..5] proximal knees
     vrfusion::FbtPoint3 sFallbackRight{1,0,0};
     DWORD rollTrackingId=0;
     // One selection for this SDK/driver thread. No implicit reselect after expiry/disconnect.
@@ -3615,6 +3862,9 @@ static void KinectThread() {
             coupledHandsGuard.Reset();
             resetChairSit();
             guardRoomEpoch.Reset();
+            legKinematicsGuard.Reset();
+            if (g_ctrlLeft) g_ctrlLeft->ResetThrowHistory();
+            if (g_ctrlRight) g_ctrlRight->ResetThrowHistory();
             const bool seated = g_kinectSeated.load();
             if (lastLegSeated != seated) {
                 for (auto *leg : {g_trackerLeftFoot, g_trackerRightFoot, g_trackerLeftKnee, g_trackerRightKnee})
@@ -3664,6 +3914,7 @@ static void KinectThread() {
                     coupledHandsGuard.Reset();
                     resetChairSit();
                     guardRoomEpoch.Reset();
+                    legKinematicsGuard.Reset();
                     headMotion.Reset();
                     if(g_hmd)g_hmd->HoldHeadVelocity();
                     InvalidateHmdYawObservation();
@@ -3828,28 +4079,18 @@ static void KinectThread() {
                         }
 
                         // ─── Auto-Tilt: Single-Target Body Midpoint Centering with Deadband & Cooldown ───
-                        if (g_kinectAutoTilt.load() && !g_kinectTiltMailbox.Locked() && head.z >= 0.8f && head.z <= 4.8f) {
-                            float zDist = head.z;
-
-                            bool feetTracked = (skel.eSkeletonPositionTrackingState[NUI_SKELETON_POSITION_FOOT_LEFT] == NUI_SKELETON_POSITION_TRACKED ||
-                                                skel.eSkeletonPositionTrackingState[NUI_SKELETON_POSITION_FOOT_RIGHT] == NUI_SKELETON_POSITION_TRACKED);
-                            bool kneesTracked = (skel.eSkeletonPositionTrackingState[NUI_SKELETON_POSITION_KNEE_LEFT] == NUI_SKELETON_POSITION_TRACKED ||
-                                                 skel.eSkeletonPositionTrackingState[NUI_SKELETON_POSITION_KNEE_RIGHT] == NUI_SKELETON_POSITION_TRACKED);
-
-                            float footY = 0.0f;
-                            if (feetTracked) {
-                                footY = (lfoot.y < rfoot.y) ? lfoot.y : rfoot.y;
-                            } else if (kneesTracked) {
-                                float lowestKneeY = (lknee.y < rknee.y) ? lknee.y : rknee.y;
-                                footY = lowestKneeY - 0.45f;
-                            } else {
-                                footY = hip.y - 0.85f;
-                            }
-
-                            // Midpoint between head and lowest body point:
-                            float midY = (head.y + footY) * 0.5f;
-                            float midAngleDeg = atan2(midY, zDist) * 57.29578f;
-
+                        float midAngleDeg = 0.0f;
+                        const bool autoTiltReady = g_kinectAutoTilt.load() && !g_kinectTiltMailbox.Locked() &&
+                            ComputeAutoTiltMidAngleDeg(
+                                shadowSeated || g_kinectSeated.load() || g_pendingSeatedChange.load(),
+                                st_head == NUI_SKELETON_POSITION_TRACKED, head.y, head.z,
+                                st_lfoot == NUI_SKELETON_POSITION_TRACKED, lfoot.y,
+                                st_rfoot == NUI_SKELETON_POSITION_TRACKED, rfoot.y,
+                                st_lknee == NUI_SKELETON_POSITION_TRACKED, lknee.y,
+                                st_rknee == NUI_SKELETON_POSITION_TRACKED, rknee.y,
+                                skel.eSkeletonPositionTrackingState[NUI_SKELETON_POSITION_HIP_CENTER] == NUI_SKELETON_POSITION_TRACKED, hip.y,
+                                midAngleDeg);
+                        if (autoTiltReady) {
                             // Cooldown: at least 4.0 seconds between motor moves to prevent any oscillation
                             auto nowTilt = std::chrono::steady_clock::now();
                             auto timeSinceLastTilt = std::chrono::duration_cast<std::chrono::milliseconds>(nowTilt - s_lastTiltTime).count();
@@ -3881,6 +4122,9 @@ static void KinectThread() {
                                 tiltUpFrames = 0;
                                 tiltDownFrames = 0;
                             }
+                        } else {
+                            tiltUpFrames = 0;
+                            tiltDownFrames = 0;
                         }
 
                         Vector4 lhip      = skel.SkeletonPositions[NUI_SKELETON_POSITION_HIP_LEFT];
@@ -4010,8 +4254,9 @@ static void KinectThread() {
                         const bool guardBodyChanged = frameFlipped || rollTrackingId!=skel.dwTrackingID ||
                             !KinectObservationFresh(lastTrackedBodyMs,GetTickCount64(),150);
                         if (guardBodyChanged) {
-                            jointRollMemory={};sFallbackRight={1,0,0};
+                            jointRollMemory={};sFallbackRight={1,0,0};ikLegRollMemory={};
                             guardRoomEpoch.Reset();
+                            legKinematicsGuard.Reset();
                         }
                         const bool guardRoomStable = guardRoomEpoch.Observe(
                             motionStableAtSample && g_kinectTiltMailbox.MotionStable(),
@@ -4020,6 +4265,9 @@ static void KinectThread() {
                         if (!guardRoomStable) {
                             coupledHandsGuard.Reset();
                             resetChairSit();
+                            legKinematicsGuard.ReleaseLocks();
+                            if (g_ctrlLeft) g_ctrlLeft->ResetThrowHistory();
+                            if (g_ctrlRight) g_ctrlRight->ResetThrowHistory();
                         }
                         rollTrackingId=skel.dwTrackingID;
                         if (frameFlipped) {
@@ -4077,13 +4325,8 @@ static void KinectThread() {
                             pelvFy = s_validPelvF[1];
                             pelvFz = s_validPelvF[2];
                         } else {
-                            // Synthesize pelvF by blending last valid pelvF (0.7) and HMD forward (0.3)
-                            pelvFx = s_validPelvF[0] * 0.7f + hmdUnitX * 0.3f;
-                            pelvFy = s_validPelvF[1] * 0.7f;
-                            pelvFz = s_validPelvF[2] * 0.7f + hmdUnitZ * 0.3f;
-                            float pLen = std::sqrt(pelvFx * pelvFx + pelvFy * pelvFy + pelvFz * pelvFz);
-                            if (pLen > 1e-4f) { pelvFx /= pLen; pelvFy /= pLen; pelvFz /= pLen; }
-                            else { pelvFx = 0.0f; pelvFy = 0.0f; pelvFz = -1.0f; }
+                            // Seed from horizontal HMD forward when no trusted pelvF exists (e.g. post-flip).
+                            SynthesizeFallbackPelvF(s_hasValidPelvF, s_validPelvF, hmdUnitX, hmdUnitZ, pelvFx, pelvFy, pelvFz);
                             waistQuat = s_validWaistQ;
                         }
 
@@ -4107,7 +4350,8 @@ static void KinectThread() {
                                 cin.armsTracked = (st_lsh == NUI_SKELETON_POSITION_TRACKED && st_rsh == NUI_SKELETON_POSITION_TRACKED &&
                                                    st_lelbow == NUI_SKELETON_POSITION_TRACKED && st_relbow == NUI_SKELETON_POSITION_TRACKED);
                                 cin.headTracked = (st_head == NUI_SKELETON_POSITION_TRACKED &&
-                                                   skel.eSkeletonPositionTrackingState[NUI_SKELETON_POSITION_SPINE] == NUI_SKELETON_POSITION_TRACKED);
+                                                   skel.eSkeletonPositionTrackingState[NUI_SKELETON_POSITION_SPINE] == NUI_SKELETON_POSITION_TRACKED &&
+                                                   skel.eSkeletonPositionTrackingState[NUI_SKELETON_POSITION_SHOULDER_CENTER] == NUI_SKELETON_POSITION_TRACKED);
                                 cin.spine = toUnmirrored(chest);
                                 cin.shoulderCenter = toUnmirrored(shCenter);
                                 cin.leftShoulder = toUnmirrored(lshoulder);
@@ -4299,7 +4543,7 @@ static void KinectThread() {
                                 else g_ctrlLeft->HoldPoseZeroVel();
                             }
                             else if (frameFlipped) g_ctrlLeft->ResetPose(lhx, lhy, lhz, (float)lrot.w, (float)lrot.x, (float)lrot.y, (float)lrot.z);
-                            else g_ctrlLeft->UpdatePose(lhx, lhy, lhz, (float)lrot.w, (float)lrot.x, (float)lrot.y, (float)lrot.z, ctrlLeftInferred);
+                            else g_ctrlLeft->UpdatePose(lhx, lhy, lhz, (float)lrot.w, (float)lrot.x, (float)lrot.y, (float)lrot.z, ctrlLeftInferred, guardRoomStable ? skeletonSampleMs : 0);
                         }
                         if (g_ctrlRight) {
                             if (st_rhand == NUI_SKELETON_POSITION_NOT_TRACKED) {
@@ -4307,7 +4551,7 @@ static void KinectThread() {
                                 else g_ctrlRight->HoldPoseZeroVel();
                             }
                             else if (frameFlipped) g_ctrlRight->ResetPose(rhx, rhy, rhz, (float)rrot.w, (float)rrot.x, (float)rrot.y, (float)rrot.z);
-                            else g_ctrlRight->UpdatePose(rhx, rhy, rhz, (float)rrot.w, (float)rrot.x, (float)rrot.y, (float)rrot.z, ctrlRightInferred);
+                            else g_ctrlRight->UpdatePose(rhx, rhy, rhz, (float)rrot.w, (float)rrot.x, (float)rrot.y, (float)rrot.z, ctrlRightInferred, guardRoomStable ? skeletonSampleMs : 0);
                         }
 
                         // Physical tracked points only; profile never alters room origin, HMD or controllers.
@@ -4530,16 +4774,108 @@ static void KinectThread() {
                             else if (!configured(1) && !placementChanged[1] && profile[1] && !measured[1]) g_trackerChest->HoldPoseZeroVel();
                             else g_trackerChest->UpdatePose(skeletonSampleMs,chestP.x,chestP.y,chestP.z,chestQuat,true,configured(1)?false:chestConf < 0.5f,placementChanged[1],configured(1));
                         }
-                        const uint64_t legFrameMs = diagnostic.time;
+                        auto lfOut=lfP, rfOut=rfP, lkOut=lkP, rkOut=rkP;
+                        auto lfQOut=lfootQuat, rfQOut=rfootQuat;
+                        auto lkQOut=proximalQuat(4,lkneeQuat), rkQOut=proximalQuat(5,rkneeQuat);
+                        if (g_optInFootLock.load(std::memory_order_relaxed)) {
+                            const bool floorOk = floorBasis.measured &&
+                                KinectObservationFresh(lastMeasuredFloorMs, skeletonSampleMs, vrfusion::kMaxFloorAgeMs);
+                            const bool tiltOk = motionStableAtSample && shadowTiltBefore &&
+                                shadowTiltBefore == shadowTiltAtReceipt &&
+                                shadowTiltBefore == g_kinectTiltMailbox.StableGeneration();
+                            const bool frameFreshOk = alignmentFrameCurrent &&
+                                KinectObservationFresh(skeletonSampleMs, GetTickCount64(), 100);
+                            auto toLegVec = [&](const Vector4& pt) -> vrfusion_fbt::LegVec3d {
+                                const auto u = unmirrored(pt);
+                                return {u.x, u.y, u.z};
+                            };
+                            vrfusion_fbt::LegKinematicsInput lin{};
+                            lin.enabled = true;
+                            lin.frameFresh = frameFreshOk;
+                            lin.roomStable = guardRoomStable;
+                            lin.floorValid = floorOk;
+                            lin.tiltStable = tiltOk;
+                            lin.seated = shadowSeated || g_kinectSeated.load() || g_pendingSeatedChange.load();
+                            lin.freezeActive = g_fbtFreezeActive.load();
+                            lin.pelvisValid = pelvisValid;
+                            lin.timestampMs = skeletonSampleMs;
+                            lin.floorY = static_cast<double>(heightOffset);
+                            const auto rHipUnm = FbtSub(unmirrored(rhip), unmirrored(lhip));
+                            lin.hipRight = {rHipUnm.x, rHipUnm.y, rHipUnm.z};
+                            lin.pelvisForward = pelvisValid
+                                ? vrfusion_fbt::LegVec3d{pelvisFrame.forward.x, pelvisFrame.forward.y, pelvisFrame.forward.z}
+                                : vrfusion_fbt::LegVec3d{pelvFx * mSign, pelvFy, pelvFz};
+                            lin.legs[0].tracked = tracked(st_lhip) && tracked(st_lknee) && tracked(st_lankle) && tracked(st_lfoot);
+                            lin.legs[0].configured = configured(2) || configured(4) || placementChanged[2] || placementChanged[4];
+                            lin.legs[0].hip = toLegVec(lhip);
+                            lin.legs[0].knee = toLegVec(lknee);
+                            lin.legs[0].ankle = toLegVec(lankle);
+                            lin.legs[0].foot = toLegVec(lfoot);
+                            lin.legs[1].tracked = tracked(st_rhip) && tracked(st_rknee) && tracked(st_rankle) && tracked(st_rfoot);
+                            lin.legs[1].configured = configured(3) || configured(5) || placementChanged[3] || placementChanged[5];
+                            lin.legs[1].hip = toLegVec(rhip);
+                            lin.legs[1].knee = toLegVec(rknee);
+                            lin.legs[1].ankle = toLegVec(rankle);
+                            lin.legs[1].foot = toLegVec(rfoot);
+                            const auto lout = legKinematicsGuard.Update(lin);
+                            auto fromLegPt = [&](vrfusion_fbt::LegVec3d v) -> vrfusion::FbtPoint3 {
+                                return {static_cast<float>(mirror ? -v.x : v.x), static_cast<float>(v.y), static_cast<float>(v.z)};
+                            };
+                            auto ikQuatFromFwdUp = [&](size_t slot, float fx, float fy, float fz, float ux, float uy, float uz) -> vr::HmdQuaternion_t {
+                                return MakeQuatFromForwardUp({fx, fy, fz}, {ux, uy, uz}, sFallbackRight, ikLegRollMemory[slot]);
+                            };
+                            auto applyLegOut = [&](size_t side, size_t footIdx, size_t kneeIdx,
+                                                   vrfusion::FbtPoint3& fOut, vrfusion::FbtPoint3& kOut,
+                                                   vr::HmdQuaternion_t& fQOut, vr::HmdQuaternion_t& kQOut) {
+                                const auto& lo = lout.legs[side];
+                                if (!lout.valid || !lo.ikApplied) {
+                                    ikLegRollMemory[side] = jointRollMemory[4 + side];
+                                    ikLegRollMemory[2 + side] = jointRollMemory[6 + side];
+                                    ikLegRollMemory[4 + side] = jointRollMemory[8 + kneeIdx];
+                                    return;
+                                }
+                                const auto& ji = lin.legs[side];
+                                const vrfusion::FbtPoint3 ikHip{static_cast<float>(ji.hip.x), static_cast<float>(ji.hip.y), static_cast<float>(ji.hip.z)};
+                                const vrfusion::FbtPoint3 ikKnee{static_cast<float>(lo.knee.x), static_cast<float>(lo.knee.y), static_cast<float>(lo.knee.z)};
+                                const vrfusion::FbtPoint3 ikAnkle{static_cast<float>(lo.ankle.x), static_cast<float>(lo.ankle.y), static_cast<float>(lo.ankle.z)};
+                                const vrfusion::FbtPoint3 ikFoot{static_cast<float>(lo.foot.x), static_cast<float>(lo.foot.y), static_cast<float>(lo.foot.z)};
+                                const auto footUnm = measured[footIdx] ? vrfusion::FbtPoint(ikFoot, ikAnkle, profile[footIdx]) : ikFoot;
+                                const auto kneeUnm = measured[kneeIdx] ? vrfusion::FbtPoint(ikKnee, ikHip, profile[kneeIdx]) : ikKnee;
+                                fOut = fromLegPt({footUnm.x, footUnm.y, footUnm.z});
+                                kOut = fromLegPt({kneeUnm.x, kneeUnm.y, kneeUnm.z});
+                                const float sDx = (ikKnee.x - ikAnkle.x) * mSign, sDy = ikKnee.y - ikAnkle.y, sDz = ikKnee.z - ikAnkle.z;
+                                const float sLen = std::sqrt(sDx*sDx + sDy*sDy + sDz*sDz);
+                                const float sUx = (sLen > 1e-4f) ? (sDx / sLen) : 0.0f;
+                                const float sUy = (sLen > 1e-4f) ? (sDy / sLen) : 1.0f;
+                                const float sUz = (sLen > 1e-4f) ? (sDz / sLen) : 0.0f;
+                                const float fDx = (ikFoot.x - ikAnkle.x) * mSign, fDy = ikFoot.y - ikAnkle.y, fDz = ikFoot.z - ikAnkle.z;
+                                const float fLen = std::sqrt(fDx*fDx + fDy*fDy + fDz*fDz);
+                                const bool fValid = (fLen > 0.04f) && ((fDx*pelvFx + fDy*pelvFy + fDz*pelvFz) / fLen > -0.2f);
+                                fQOut = fValid
+                                    ? ikQuatFromFwdUp(side, fDx, fDy, fDz, sUx*0.4f, sUy*0.4f + 0.6f, sUz*0.4f)
+                                    : ikQuatFromFwdUp(side, pelvFx, pelvFy*0.3f - 0.15f, pelvFz, sUx*0.4f, sUy*0.4f + 0.6f, sUz*0.4f);
+                                const float tDx = (ikHip.x - ikKnee.x) * mSign, tDy = ikHip.y - ikKnee.y, tDz = ikHip.z - ikKnee.z;
+                                const vr::HmdQuaternion_t legKneeQ = ikQuatFromFwdUp(2 + side, sUx*0.4f + pelvFx*0.7f, pelvFy*0.7f, sUz*0.4f + pelvFz*0.7f, tDx, tDy, tDz);
+                                if (!profile[kneeIdx]) { ikLegRollMemory[4 + side] = {}; kQOut = legKneeQ; }
+                                else if (!measured[kneeIdx]) { ikLegRollMemory[4 + side] = {}; kQOut = legKneeQ; }
+                                else { kQOut = ikQuatFromFwdUp(4 + side, pelvFx, pelvFy, pelvFz, tDx, tDy, tDz); }
+                            };
+                            applyLegOut(0, 2, 4, lfOut, lkOut, lfQOut, lkQOut);
+                            applyLegOut(1, 3, 5, rfOut, rkOut, rfQOut, rkQOut);
+                        } else {
+                            ikLegRollMemory={};
+                            legKinematicsGuard.Reset();
+                        }
+                        const uint64_t legFrameMs = skeletonSampleMs;
                         auto updateLeg=[&](CVRFusionTracker* tracker,size_t i,vrfusion::FbtPoint3 p,const vr::HmdQuaternion_t& q) {
                             if(!tracker) return;
                             if((configured(i)||placementChanged[i])&&!fresh(i)) tracker->InvalidateOffsetPose();
                             else tracker->UpdateMeasuredLeg(legFrameMs,jointMeasured[i]&&(!profile[i]||measured[i]||configured(i)||placementChanged[i]),p.x,p.y,p.z,q,placementChanged[i],configured(i));
                         };
-                        updateLeg(g_trackerLeftFoot,2,lfP,lfootQuat);
-                        updateLeg(g_trackerRightFoot,3,rfP,rfootQuat);
-                        updateLeg(g_trackerLeftKnee,4,lkP,proximalQuat(4,lkneeQuat));
-                        updateLeg(g_trackerRightKnee,5,rkP,proximalQuat(5,rkneeQuat));
+                        updateLeg(g_trackerLeftFoot,2,lfOut,lfQOut);
+                        updateLeg(g_trackerRightFoot,3,rfOut,rfQOut);
+                        updateLeg(g_trackerLeftKnee,4,lkOut,lkQOut);
+                        updateLeg(g_trackerRightKnee,5,rkOut,rkQOut);
                         // A4/R1: explicit short measured-only elbow-output preview.
                         // No SDK smoothing (including change in flight), no configured/profiled elbows,
                         // no inferred input, no body/coordinate/tilt transition or calibration work.
@@ -4638,9 +4974,12 @@ static void KinectThread() {
                     if(g_trackerLeftElbow)g_trackerLeftElbow->SetAdaptiveElbowOutput(false);
                     if(g_trackerRightElbow)g_trackerRightElbow->SetAdaptiveElbowOutput(false);
                     coupledHandsGuard.Reset();
+                    legKinematicsGuard.ReleaseLocks();
+                    if (g_ctrlLeft) g_ctrlLeft->ResetThrowHistory();
+                    if (g_ctrlRight) g_ctrlRight->ResetThrowHistory();
                     InvalidateHmdYawObservation();
                     headMotion.Reset();if(g_hmd)g_hmd->HoldHeadVelocity();
-                    jointRollMemory={};sFallbackRight={1,0,0};
+                    jointRollMemory={};sFallbackRight={1,0,0};ikLegRollMemory={};
                     tiltUpFrames = 0;
                     tiltDownFrames = 0;
                     if (g_kinectAutoTilt.load() && !g_kinectTiltMailbox.Locked()) {
@@ -4668,6 +5007,9 @@ static void KinectThread() {
                 frameBudget.InterruptSkeletonWork();
                 skeletonDiag.Acquisition(vrfusion::KinectAcquisition::ReadFailed,0);
                 coupledHandsGuard.Reset();
+                legKinematicsGuard.ReleaseLocks();
+                if (g_ctrlLeft) g_ctrlLeft->ResetThrowHistory();
+                if (g_ctrlRight) g_ctrlRight->ResetThrowHistory();
                 jointShadow.Retire();skeletonDiag.jointShadow={};
                 InvalidateHmdYawObservation();
             }
@@ -4677,6 +5019,9 @@ static void KinectThread() {
             if(g_trackerRightElbow)g_trackerRightElbow->SetAdaptiveElbowOutput(false);
             frameBudget.InterruptSkeletonWork();
             coupledHandsGuard.Reset();
+            legKinematicsGuard.ReleaseLocks();
+            if (g_ctrlLeft) g_ctrlLeft->ResetThrowHistory();
+            if (g_ctrlRight) g_ctrlRight->ResetThrowHistory();
             jointShadow.Retire();skeletonDiag.jointShadow={};
             skeletonDiag.Acquisition(skeletonWait==WAIT_TIMEOUT?vrfusion::KinectAcquisition::Timeout:
                 vrfusion::KinectAcquisition::WaitFailed,0);

@@ -513,6 +513,7 @@ final class VideoWorker extends VideoSession {
         private long sampleFrom, outputPollMillis, lastDrainNanos;
         private boolean inputSubmittedSinceDrain;
         private final InputReceipt legacyAdmissionReceipt=new InputReceipt();
+        private final DirectInputAdmission directAdmission;
         private boolean directInputStarted, directOutputSeen;
         private long firstDirectInputNanos;
         private int queuedPictures, inputTimeouts, inputTooLarge, ready, coalesced, submitted, stalePtsDropped;
@@ -529,6 +530,10 @@ final class VideoWorker extends VideoSession {
             this.hevc = hevc;
             this.dolby = dolby;
             this.completeHevcAu = completeHevcAu;
+            directAdmission = completeHevcAu ? null : new DirectInputAdmission(
+                    (timeout,retry)->codec.dequeueInputBuffer(timeout), this::drainNow,
+                    VideoWorker.this::stopped, System::nanoTime, codec::getInputBuffer,
+                    this::nextPts, (index,length,pts,flags)->codec.queueInputBuffer(index,0,length,pts,flags));
             attachDiagnosticWindow();
             attachGeometryWindow();
             this.outputPollMillis = VideoSession.outputPollMillis(refresh);
@@ -569,35 +574,24 @@ final class VideoWorker extends VideoSession {
             long now = System.nanoTime();
             if (!directInputStarted) { directInputStarted = true; firstDirectInputNanos = now; }
             long budget = directInputBudget(firstDirectInputNanos, now, directOutputSeen);
-            int index = awaitStartupInput(budget, codec::dequeueInputBuffer, this::drainNow,
-                    VideoWorker.this::stopped, System::nanoTime);
-            if (stopped()) return;
-            if (index < 0) {
-                if (picture) {inputTimeouts++; DecoderActivity.Window w=attachedDiagnostic(); if(w!=null)w.timeout(SystemClock.elapsedRealtime());}
-                throw new PeerDiscontinuity("direct NAL input timeout type=" + type
-                        + " hevc=" + hevc + " pictures=" + queuedPictures + " submitted=" + submitted);
-            }
-            ByteBuffer input = codec.getInputBuffer(index);
-            if (input != null) input.clear();
-            if (input == null || input.remaining() < length) {
-                if (!stopped()) {
-                    if (picture) {inputTooLarge++; DecoderActivity.Window w=attachedDiagnostic(); if(w!=null)w.tooLarge(SystemClock.elapsedRealtime());}
-                    // Retiring the codec releases the held input; an empty
-                    // fabricated buffer would not restore a missing reference.
-                    throw new PeerDiscontinuity("direct NAL input capacity");
-                }
-                return;
-            }
-            input.put(nal, offset, length);
             boolean config = hevc ? type >= 32 && type <= 34 : type == 7 || type == 8;
             boolean key = hevc ? type >= 19 && type <= 21 : type == 5;
             int flags = config ? MediaCodec.BUFFER_FLAG_CODEC_CONFIG : key ? MediaCodec.BUFFER_FLAG_KEY_FRAME : 0;
-            if (!stopped()) {
-                long pts = nextPts();
-                codec.queueInputBuffer(index, 0, length, pts, flags);
+            DirectInputAdmission.Result admitted = directAdmission.submit(now,budget,nal,offset,length,flags);
+            if (admitted == DirectInputAdmission.Result.QUEUED) {
                 inputSubmittedSinceDrain = true;
                 if (picture) {queuedPictures++; DecoderActivity.Window w=attachedDiagnostic(); if(w!=null)w.input(SystemClock.elapsedRealtime(),length);}
                 hdr10PlusSeiQueued += hdrMessages;
+            } else if (!stopped() && admitted != DirectInputAdmission.Result.STOPPED) {
+                // Retiring the exact peer/codec releases any held input. An
+                // empty fabricated buffer cannot repair a lost reference NAL.
+                if (admitted == DirectInputAdmission.Result.TIMEOUT) {
+                    if (picture) {inputTimeouts++; DecoderActivity.Window w=attachedDiagnostic(); if(w!=null)w.timeout(SystemClock.elapsedRealtime());}
+                    throw new PeerDiscontinuity("direct NAL input timeout type=" + type
+                            + " hevc=" + hevc + " pictures=" + queuedPictures + " submitted=" + submitted);
+                }
+                if (picture) {inputTooLarge++; DecoderActivity.Window w=attachedDiagnostic(); if(w!=null)w.tooLarge(SystemClock.elapsedRealtime());}
+                throw new PeerDiscontinuity("direct NAL input capacity");
             }
         }
 

@@ -243,16 +243,17 @@ public class SmokeHarnessI4 {
 
         AtomicBoolean occupied = new AtomicBoolean(false);
         AudioCapture.OwnershipAttempt attempt = new AudioCapture.OwnershipAttempt();
+        final long ownershipNow = now;
         AudioCapture.Ownership res = attempt.attempt(
-                occupied, () -> true, () -> true, capture::uncertain, now);
+                occupied, () -> true, () -> true, capture::uncertain, () -> ownershipNow);
         assertEq(res, AudioCapture.Ownership.UNAVAILABLE, "uncertain ownership unavailable");
 
         AtomicBoolean busyFlag = new AtomicBoolean(true);
         AudioCapture.OwnershipAttempt busyAttempt = new AudioCapture.OwnershipAttempt();
-        assertEq(busyAttempt.attempt(busyFlag, () -> true, () -> true, () -> false, 1000L),
+        assertEq(busyAttempt.attempt(busyFlag, () -> true, () -> true, () -> false, () -> 1000L),
                 AudioCapture.Ownership.BUSY, "initial busy");
         assertEq(busyAttempt.attempt(busyFlag, () -> true, () -> true, () -> false,
-                1000L + AudioCapture.OwnershipAttempt.BUSY_RETRY_MS),
+                () -> 1000L + AudioCapture.OwnershipAttempt.BUSY_RETRY_MS),
                 AudioCapture.Ownership.UNAVAILABLE, "busy retry exhausted");
 
         // 5. VideoSession RecenterRequest + PacketFlags + SensorEpoch stale rejection.

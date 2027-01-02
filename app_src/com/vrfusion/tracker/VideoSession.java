@@ -248,6 +248,58 @@ abstract class VideoSession {
         int index=awaitInputAdmission(started,budget,(timeout,retry)->dequeue.applyAsInt(timeout),drain,stopped,clock,null);
         return index>=0?index:-1;
     }
+    /** Owns one direct NAL admission through the actual queue boundary. A late
+     * held input is never fabricated into an empty buffer; the caller must
+     * retire this peer/codec on TIMEOUT or CAPACITY (or on Stop as usual).
+     * Reused per codec, with no additional allocations on the NAL hot path. */
+    static final class DirectInputAdmission {
+        enum Result { QUEUED, TIMEOUT, CAPACITY, STOPPED }
+        interface Queue {
+            void submit(int index, int length, long pts, int flags);
+        }
+        private final InputPoll poll;
+        private final Runnable drain;
+        private final java.util.function.BooleanSupplier stopped;
+        private final java.util.function.LongSupplier clock, nextPts;
+        private final java.util.function.IntFunction<ByteBuffer> getInput;
+        private final Queue queue;
+        private final InputReceipt receipt = new InputReceipt();
+
+        DirectInputAdmission(InputPoll poll, Runnable drain,
+                java.util.function.BooleanSupplier stopped,
+                java.util.function.LongSupplier clock,
+                java.util.function.IntFunction<ByteBuffer> getInput,
+                java.util.function.LongSupplier nextPts, Queue queue) {
+            this.poll=poll; this.drain=drain; this.stopped=stopped; this.clock=clock;
+            this.getInput=getInput; this.nextPts=nextPts; this.queue=queue;
+        }
+
+        Result submit(long started, long budget, byte[] nal, int offset, int length, int flags) {
+            budget = Math.min(DIRECT_STARTUP_INPUT_NS, budget);
+            int index=awaitInputAdmission(started,budget,poll,drain,stopped,clock,receipt);
+            if(stopped.getAsBoolean())return Result.STOPPED;
+            if(index<0)return Result.TIMEOUT;
+            long admitted=clock.getAsLong();
+            if(!inputBudgetCurrent(started,receipt.observedAt(),admitted,budget))return Result.TIMEOUT;
+            if(stopped.getAsBoolean())return Result.STOPPED;
+            ByteBuffer input=getInput.apply(index);
+            if(stopped.getAsBoolean())return Result.STOPPED;
+            long copiedFrom=clock.getAsLong();
+            // getInputBuffer is a vendor call too. Do not copy if it used the
+            // remaining allowance, and keep the high-water clock after it.
+            if(!inputBudgetCurrent(started,admitted,copiedFrom,budget))return Result.TIMEOUT;
+            if(input!=null)input.clear();
+            if(input==null||input.remaining()<length)return Result.CAPACITY;
+            input.put(nal,offset,length);
+            if(stopped.getAsBoolean())return Result.STOPPED;
+            long pts=nextPts.getAsLong();
+            if(!inputBudgetCurrent(started,copiedFrom,clock.getAsLong(),budget))return Result.TIMEOUT;
+            if(stopped.getAsBoolean())return Result.STOPPED;
+            queue.submit(index,length,pts,flags);
+            return Result.QUEUED;
+        }
+    }
+
     /** Poll finished codec outputs four times per refresh, regardless of TCP chunk timing.
      * The floor avoids spinning; unknown display rates use the low-latency default. */
     static long outputPollMillis(float refreshHz) {

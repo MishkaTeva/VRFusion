@@ -1,7 +1,7 @@
 // T4: explicit independent floor/sole references, offline advisory candidate.
 #include "../../driver_vrfusion/src/floor_contact_fit.h"
+#include "manual_input.h"
 #include <array>
-#include <charconv>
 #include <cmath>
 #include <cstdint>
 #include <iomanip>
@@ -27,48 +27,20 @@ constexpr int64_t kMaxYmm=10000,kMaxOffsetInputMm=200;
 constexpr double kRmsLimitM=0.025;
 static_assert(kBins==f::SoleContactProfile::kNumBins);
 
-enum class Read {Line,End,Invalid};
-Read readLine(std::istream& input,std::string& line,std::size_t& total) {
-    line.clear();
-    for(;;) {
-        const int c=input.get();
-        if(c==std::char_traits<char>::eof())
-            return input.eof()&&!input.bad()&&line.empty()?Read::End:Read::Invalid;
-        if(++total>kMaxTotal)return Read::Invalid;
-        if(c=='\n') {
-            if(!line.empty()&&line.back()=='\r')line.pop_back();
-            return Read::Line;
-        }
-        if(line.size()>=kMaxLine||(!line.empty()&&line.back()=='\r')||
-           (c!='\r'&&(c<32||c>126)))return Read::Invalid;
-        line.push_back(static_cast<char>(c));
-    }
+namespace parse=vrfusion_diag::manual_input;
+using Read=parse::Read;
+Read readLine(std::istream& input,std::string& line,std::size_t& total){
+    return parse::read_line(input,line,total,kMaxLine,kMaxTotal);
 }
 template<std::size_t N>
-bool split(std::string_view line,std::array<std::string_view,N>& fields) {
-    std::size_t start=0;
-    for(std::size_t i=0;i<N;++i) {
-        auto end=line.find(' ',start);
-        if(i+1==N) {
-            if(end!=std::string_view::npos)return false;
-            end=line.size();
-        } else if(end==std::string_view::npos)return false;
-        if(end<=start||end-start>32)return false;
-        fields[i]=line.substr(start,end-start);start=end+1;
-    }
-    return true;
-}
-bool unsignedDecimal(std::string_view text,uint64_t& value) {
-    if(text.empty()||(text.size()>1&&text.front()=='0'))return false;
-    for(char c:text)if(c<'0'||c>'9')return false;
-    auto r=std::from_chars(text.data(),text.data()+text.size(),value);
-    return r.ec==std::errc{}&&r.ptr==text.data()+text.size();
+bool split(std::string_view line,std::array<std::string_view,N>& fields){
+    return parse::split_exact(line,fields,32);
 }
 bool coordinate(std::string_view text,int64_t& value) {
     const bool neg=!text.empty()&&text.front()=='-';
     if(neg)text.remove_prefix(1);
     uint64_t magnitude=0;
-    if(!unsignedDecimal(text,magnitude)||magnitude>static_cast<uint64_t>(kMaxYmm)||(neg&&magnitude==0))return false;
+    if(!parse::unsigned_integer(text,magnitude)||magnitude>static_cast<uint64_t>(kMaxYmm)||(neg&&magnitude==0))return false;
     value=static_cast<int64_t>(magnitude)*(neg?-1:1);
     return true;
 }
@@ -86,7 +58,7 @@ bool readSamples(std::istream& input,Input& out) {
     std::array<std::string_view,2> header{};
     uint64_t epoch=0,last=0;
     if(readLine(input,line,total)!=Read::Line||!split(line,header)||
-        header[0]!=kHeader||!unsignedDecimal(header[1],epoch)||!epoch)return false;
+        header[0]!=kHeader||!parse::unsigned_integer(header[1],epoch)||!epoch)return false;
     for(;;) {
         const auto read=readLine(input,line,total);
         if(read==Read::End)return out.count>0;
@@ -94,10 +66,10 @@ bool readSamples(std::istream& input,Input& out) {
         std::array<std::string_view,7> fields{};
         uint64_t rowEpoch=0,stamp=0,bin=0,depth=0;
         int64_t foot=0,floor=0;
-        if(!split(line,fields)||!unsignedDecimal(fields[0],rowEpoch)||rowEpoch!=epoch||
-            !unsignedDecimal(fields[1],stamp)||stamp<=last||stamp>kMaxStampMs||
-            !unsignedDecimal(fields[2],bin)||bin>=kBins||
-            !unsignedDecimal(fields[3],depth)||depth<kMinDepthMm||depth>kMaxDepthMm||
+        if(!split(line,fields)||!parse::unsigned_integer(fields[0],rowEpoch)||rowEpoch!=epoch||
+            !parse::unsigned_integer(fields[1],stamp)||stamp<=last||stamp>kMaxStampMs||
+            !parse::unsigned_integer(fields[2],bin)||bin>=kBins||
+            !parse::unsigned_integer(fields[3],depth)||depth<kMinDepthMm||depth>kMaxDepthMm||
             !coordinate(fields[4],foot)||!coordinate(fields[5],floor)||
             (fields[6]!="0"&&fields[6]!="1"))return false;
         // Exact interior millimetre boundaries are deliberately not admitted:

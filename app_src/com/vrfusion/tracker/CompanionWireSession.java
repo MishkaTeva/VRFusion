@@ -28,9 +28,33 @@ final class CompanionWireSession implements Runnable {
     synchronized void close(){
         closed=true;try{server.close();}catch(Exception ignored){}if(peer!=null)try{peer.close();}catch(Exception ignored){}
     }
-    private boolean live(){return !closed&&gate.live(ticket,clock.now());}
+    // Clock observations that change/validate the lease must be ordered by
+    // the same monitor as UI touches and status. Sampling before acquiring
+    // it can falsely look like a clock regression after a scheduled-out wire
+    // thread resumes behind a newer UI observation.
+    private long liveNow(){
+        synchronized(gate){
+            if(closed)return -1;
+            long now=clock.now();return gate.live(ticket,now)?now:-1;
+        }
+    }
+    private boolean withinLocked(long start,long now){
+        return !closed&&start>=0&&now>=start&&now-start<IO_MS&&gate.live(ticket,now);
+    }
     private boolean within(long start){
-        long now=clock.now();return now>=start&&now-start<IO_MS&&live();
+        synchronized(gate){return !closed&&withinLocked(start,clock.now());}
+    }
+    // The thread may be delayed after the last request byte is read/checked.
+    // A late request cannot mark the first connection ready or renew the
+    // established peer lease; the same sample fences both state transitions.
+    CompanionProtocol.Pointer pollWithin(long start,long previous){
+        synchronized(gate){
+            if(closed)return null;
+            long received=clock.now();
+            if(!withinLocked(start,received))return null;
+            if(previous==0&&!gate.connected(ticket,received))return null;
+            return gate.poll(ticket,received);
+        }
     }
     private boolean transfer(SocketChannel socket,ByteBuffer bytes,boolean write,long start)throws Exception{
         while(bytes.hasRemaining()){
@@ -45,7 +69,7 @@ final class CompanionWireSession implements Runnable {
         try{
             server.configureBlocking(false);
             SocketChannel channel=null;
-            while(live()){
+            while(liveNow()>=0){
                 channel=server.accept();if(channel!=null)break;Thread.sleep(8L);
             }
             if(channel==null||!own(channel))return;
@@ -54,16 +78,11 @@ final class CompanionWireSession implements Runnable {
             server.close(); // one connection only, even after malformed input
             channel.configureBlocking(false);socket.setTcpNoDelay(true);socket.setSendBufferSize(1024);
             ByteBuffer request=ByteBuffer.allocate(CompanionProtocol.REQUEST_BYTES);long last=0;
-            while(live()){
-                long start=clock.now();request.clear();
+            for(;;){
+                long start=liveNow();if(start<0)return;request.clear();
                 if(!transfer(channel,request,false,start))return;
                 long sequence=CompanionProtocol.request(request.array(),ticket.challenge,last);if(sequence==0)return;
-                CompanionProtocol.Pointer pointer;
-                synchronized(gate){
-                    long received=clock.now();
-                    if(last==0&&!gate.connected(ticket,received))return;
-                    pointer=gate.poll(ticket,received);
-                }
+                CompanionProtocol.Pointer pointer=pollWithin(start,last);
                 if(pointer==null||!transfer(channel,ByteBuffer.wrap(CompanionProtocol.response(ticket.challenge,sequence,pointer)),true,start))return;
                 last=sequence;Thread.sleep(8L);
             }

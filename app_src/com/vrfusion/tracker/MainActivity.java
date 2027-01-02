@@ -2541,6 +2541,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         final Button imuPriorityArm;
         final TextView imuPriorityReport;
         final ToggleRow localPlaybackMute,rememberGain;
+        final Button languageSystem, languageEnglish, languageRussian;
+        final TextView languageStatus;
         final TextView playbackMuteStatus,playbackGainValue,audioAgeStatus;
         final Button playbackRouteRead,playbackRouteCopy;
         final TextView playbackRouteReport;
@@ -2816,6 +2818,17 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
             addHint(controls, R.string.ui_link_render_hint);
 
             addSection(controls, R.string.ui_interface_section);
+            addHint(controls, R.string.ui_language_title);
+            languageStatus = label("",12,UI_MUTED,false);
+            controls.addView(languageStatus);
+            languageSystem = createStyledButton(text(R.string.ui_language_system),UI_CARD);
+            languageEnglish = createStyledButton(text(R.string.ui_language_english),UI_CARD);
+            languageRussian = createStyledButton(text(R.string.ui_language_russian),UI_CARD);
+            languageSystem.setOnClickListener(v -> chooseLanguage(UiLanguageChoice.SYSTEM,languageSystem));
+            languageEnglish.setOnClickListener(v -> chooseLanguage(UiLanguageChoice.ENGLISH,languageEnglish));
+            languageRussian.setOnClickListener(v -> chooseLanguage(UiLanguageChoice.RUSSIAN,languageRussian));
+            controls.addView(languageSystem); controls.addView(languageEnglish); controls.addView(languageRussian);
+            addHint(controls,R.string.ui_language_hint);
             addAdjustment(controls, R.string.ui_hud_scale, 50, 160, 5,
                     () -> Math.round(uiScale * 100), v -> uiScale = v / 100f, "%", false);
             addSwitch(controls, R.string.video_output_notice_allow, videoOutputNoticeEnabled, value -> {
@@ -4619,7 +4632,42 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
                     ?R.string.imu_priority_unknown:R.string.imu_priority_off;
             setTextIfChanged(imuPriorityReport,text(report));
         }
+        private boolean languageChoiceAllowed() {
+            Window window=dialog.getWindow();
+            VideoWorker worker=videoWorker;
+            return android.os.Looper.myLooper()==android.os.Looper.getMainLooper()
+                    && activeMainActivity==MainActivity.this&&isAlive(MainActivity.this)&&videoResumed
+                    && settingsPanel==this&&settingsDialog==dialog&&dialog.isShowing()&&window!=null
+                    && window.getDecorView().getWindowVisibility()==View.VISIBLE&&window.getDecorView().hasWindowFocus()
+                    && proximityInteractiveUnlocked()&&cameraDialog==null&&!UPDATES.busy()
+                    && !VRFusionService.trackingBusy()&&VIDEO_REQUESTS.buttonAction(VRFusionService.isServiceActive)==ButtonAction.START
+                    && !CompanionRole.active()&&h2SurfaceFence==null&&!VIDEO.isQuarantined()
+                    && (worker==null||worker.connectedPeer==0)&&!receivingVideo(SystemClock.elapsedRealtime());
+        }
+        private int languageChoiceLabel(UiLanguageChoice choice) {
+            switch(choice) {
+                case ENGLISH: return R.string.ui_language_english;
+                case RUSSIAN: return R.string.ui_language_russian;
+                default: return R.string.ui_language_system;
+            }
+        }
+        private void chooseLanguage(UiLanguageChoice choice,Button button) {
+            // Preference only, no Activity recreation, session stop/start or device locale change.
+            if(languageChoiceAllowed()&&button.isShown()&&button.getGlobalVisibleRect(new android.graphics.Rect()))
+                VRFusionService.saveLocalLanguageChoice(MainActivity.this,choice);
+            refreshLanguageChoice();
+        }
+        private void refreshLanguageChoice() {
+            if(languageSystem==null||languageEnglish==null||languageRussian==null||languageStatus==null)return;
+            UiLanguageChoice saved=VRFusionService.savedLanguageChoice(MainActivity.this);
+            boolean allowed=languageChoiceAllowed();
+            languageSystem.setEnabled(allowed&&saved!=UiLanguageChoice.SYSTEM);
+            languageEnglish.setEnabled(allowed&&saved!=UiLanguageChoice.ENGLISH);
+            languageRussian.setEnabled(allowed&&saved!=UiLanguageChoice.RUSSIAN);
+            setTextIfChanged(languageStatus,text(R.string.ui_language_selected,text(languageChoiceLabel(saved))));
+        }
         void refreshSwitchStates() {
+            refreshLanguageChoice();
             refreshShade();
             refreshPlaybackMute();
             reconcileImuPriority();

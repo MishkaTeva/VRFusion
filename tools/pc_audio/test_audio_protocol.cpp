@@ -1,8 +1,26 @@
 #include "audio_protocol.h"
 #include <algorithm>
 #include <cstdlib>
+#include <deque>
+#include <new>
 #define CHECK(x) do { if(!(x)){std::cerr<<"CHECK failed at line "<<__LINE__<<": " #x "\n";std::abort();} } while(false)
 #include <iostream>
+// Allocation counter for the synthetic hot path only. Ordinary test model
+// allocations are excluded, and both throwing and sized delete forms match.
+namespace allocation_probe {
+thread_local bool enabled=false;
+thread_local size_t calls=0;
+}
+void* operator new(size_t n){
+    if(allocation_probe::enabled)++allocation_probe::calls;
+    if(void* p=std::malloc(n?n:1))return p;
+    throw std::bad_alloc();
+}
+void* operator new[](size_t n){return ::operator new(n);}
+void operator delete(void* p) noexcept {std::free(p);}
+void operator delete[](void* p) noexcept {::operator delete(p);}
+void operator delete(void* p,size_t) noexcept {::operator delete(p);}
+void operator delete[](void* p,size_t) noexcept {::operator delete[](p);}
 using namespace vraudio;
 static void check_ledger(const Queue& q,uint64_t accepted,uint64_t consumed,
                          uint64_t overflow,uint64_t cleared,size_t depth){
@@ -139,6 +157,118 @@ static void test_queue_model(){
     while(!model.empty()){verify(actual.pop()==popModel(),"final drain bytes/order");compare();}
     verify(actual.pop().empty(),"empty final pop");compare();
     verify(evictions&&multipleEvictions&&partialEvictions&&shortReads&&emptyPops&&zeroReads&&nonemptyClears&&rejectedPushes&&rejectedReads,"required operation coverage");
+}
+static void test_fixed_queue_boundary(){
+    using Clock=std::chrono::steady_clock;
+    const auto now=Clock::time_point{};
+    const auto later=now+std::chrono::milliseconds(1);
+    // Force a write crossing the physical ring end, with old valid entries
+    // both before and after the reader advances. Check unaligned mono input,
+    // copied payload/receipt, wrap reservation, partial read and later push.
+    Queue q;
+    for(unsigned i=0;i<5;++i)q.push_silence(max_frames,now);
+    q.push_silence(max_frames-10,now);
+    q.consume_front();
+    CHECK(q.pending_frames()==queue_frames-max_frames-10);
+    std::array<uint8_t,25*2+1> mono{};
+    std::array<uint8_t,25*4> expected{};
+    for(size_t i=0;i<25;++i){
+        mono[2*i+1]=static_cast<uint8_t>(i+7);mono[2*i+2]=static_cast<uint8_t>(255-i);
+        expected[4*i]=expected[4*i+2]=mono[2*i+1];
+        expected[4*i+1]=expected[4*i+3]=mono[2*i+2];
+    }
+    q.push_mono(mono.data()+1,25,later);
+    mono.fill(0); // capture/decoder buffer may immediately be recycled
+    for(unsigned i=0;i<5;++i)q.consume_front();
+    auto f=q.front();CHECK(f&&f->queued==later&&f->bytes==expected.size());
+    CHECK(std::equal(expected.begin(),expected.end(),f->data));
+    // Read exactly the tail and then part of the wrapped prefix. A new
+    // packet may enter before and after crossing without altering unread PCM.
+    std::array<uint8_t,10*4> tail{};
+    CHECK(q.read(tail.data(),tail.size())==tail.size());
+    CHECK(std::equal(tail.begin(),tail.end(),expected.begin()));
+    q.push_silence(30,later);
+    f=q.front();CHECK(f&&f->queued==later&&f->bytes==15*4);
+    CHECK(std::equal(expected.begin()+static_cast<std::ptrdiff_t>(tail.size()),expected.end(),f->data));
+    std::array<uint8_t,50*4> out{};out.fill(0x5a);
+    CHECK(q.read(out.data(),out.size())==45*4);
+    CHECK(std::equal(expected.begin()+static_cast<std::ptrdiff_t>(tail.size()),expected.end(),out.begin()));
+    CHECK(std::all_of(out.begin()+15*4,out.begin()+45*4,[](auto x){return x==0;}));
+    CHECK(std::all_of(out.begin()+45*4,out.end(),[](auto x){return x==0x5a;}));
+    check_ledger(q,queue_frames-10+25+30,queue_frames-10+25+30,0,0,0);
+    // Saturate descriptor capacity with one-frame packets, exercise many
+    // descriptor/ring wraps. Oldest entries (not arbitrary frames) evict.
+    for(size_t i=0;i<queue_frames*3;++i){
+        const std::array<uint8_t,4> sample{uint8_t(i&255),uint8_t((i>>8)&255),0x51,0x52};
+        q.push_stereo(sample.data(),1,now);
+    }
+    CHECK(q.pending_frames()==queue_frames&&q.dropped==queue_frames*2);
+    for(size_t i=queue_frames*2;i<queue_frames*3;++i){
+        std::array<uint8_t,4> sample{};
+        CHECK(q.read(sample.data(),sample.size())==sample.size());
+        CHECK(sample[0]==uint8_t(i&255)&&sample[1]==uint8_t((i>>8)&255)&&sample[2]==0x51&&sample[3]==0x52);
+    }
+    CHECK(q.empty());
+    const auto before=q.frame_ledger();
+    for(const size_t bad:{size_t{0},size_t{max_frames+1},SIZE_MAX}){
+        bool rejected=false;try{q.push_silence(bad,now);}catch(const std::runtime_error&){rejected=true;}CHECK(rejected);
+        rejected=false;try{q.push_stereo(out.data(),bad,now);}catch(const std::runtime_error&){rejected=true;}CHECK(rejected);
+        rejected=false;try{q.push_mono(out.data(),bad,now);}catch(const std::runtime_error&){rejected=true;}CHECK(rejected);
+    }
+    bool rejected=false;try{q.push_stereo(nullptr,1,now);}catch(const std::runtime_error&){rejected=true;}CHECK(rejected);
+    rejected=false;try{q.push_mono(nullptr,1,now);}catch(const std::runtime_error&){rejected=true;}CHECK(rejected);
+    const auto after=q.frame_ledger();
+    CHECK(after.exact&&before.accepted==after.accepted&&before.consumed==after.consumed&&before.overflow==after.overflow&&after.depth==0&&before.expired==after.expired&&before.cleared==after.cleared);
+}
+static void test_allocation_free_pcm_and_wire(){
+    using Clock=std::chrono::steady_clock;
+    using State=FirstPlaybackWrite::State;
+    const auto t=Clock::time_point{};
+    const auto clock=[&]()->std::optional<Clock::time_point>{return t;};
+    const auto not_due=[](Clock::time_point){return false;};
+    Queue tx,rx;Sequence seq;
+    std::array<uint8_t,max_payload> pcm{},read{};
+    for(size_t i=0;i<pcm.size();++i)pcm[i]=static_cast<uint8_t>(i%251);
+    const auto blocked=[](const uint8_t*,size_t)->size_t{return 0;};
+    constexpr size_t iterations=3000;
+    allocation_probe::calls=0;allocation_probe::enabled=true;
+    for(size_t i=0;i<iterations;++i){
+        const uint16_t frames=static_cast<uint16_t>(1+(i*137)%max_frames);
+        const auto n=size_t(frames)*stereo_frame_bytes;
+        tx.push_stereo(pcm.data(),frames,t);
+        rx.push_mono(pcm.data(),frames,t);
+        CHECK(rx.read(read.data(),n)==n);
+        for(size_t x=0;x<frames;++x){CHECK(read[4*x]==pcm[2*x]&&read[4*x+1]==pcm[2*x+1]);CHECK(read[4*x+2]==pcm[2*x]&&read[4*x+3]==pcm[2*x+1]);}
+        rx.push_silence(frames,t);CHECK(rx.read(read.data(),n)==n);
+        CHECK(std::all_of(read.begin(),read.begin()+static_cast<std::ptrdiff_t>(n),[](auto x){return x==0;}));
+        CHECK(write_first_playback(tx,seq,clock,not_due,blocked).state==State::WouldBlock);
+        const auto write=[&](const uint8_t* data,size_t bytes)->size_t{
+            CHECK(bytes==header_bytes+n&&decode(data).seq==i&&decode(data).frames==frames);
+            CHECK(std::equal(pcm.data(),pcm.data()+n,data+header_bytes));
+            // Some iterations commit a partial packet; the same buffer
+            // remains owned after queue clear and exact suffix continuation.
+            return i%2?bytes:size_t{3};
+        };
+        auto first=write_first_playback(tx,seq,clock,not_due,write);
+        if(i%2)CHECK(first.state==State::Complete&&first.wire.empty());
+        else{
+            CHECK(first.state==State::Partial&&first.sent==3&&first.wire.size()==header_bytes+n);
+            tx.clear();
+            const auto finish=[&](const uint8_t* data,size_t bytes){
+                CHECK(data==first.wire.data()+3&&bytes==first.wire.size()-3);return bytes;
+            };
+            CHECK(write_pending_wire(first.wire,first.sent,first.admitted,clock,finish));
+            CHECK(first.sent==first.wire.size());
+        }
+        CHECK(seq.next()==i+1&&tx.empty()&&rx.empty());
+        WirePacket control;control.assign({Kind::Desired,0,0,3});
+        size_t sent=0;CHECK(write_pending_wire(control,sent,t,clock,[](const uint8_t* data,size_t bytes){
+            CHECK(bytes==header_bytes&&decode(data).kind==Kind::Desired);return bytes;
+        })&&sent==header_bytes);
+    }
+    allocation_probe::enabled=false;
+    CHECK(allocation_probe::calls==0);
+    std::cout<<"VRA1 fixed PCM/wire hot path: "<<iterations<<" cycles, allocations="<<allocation_probe::calls<<", queue_bytes="<<sizeof(Queue)<<" PASS\n";
 }
 static void test_status_freshness(){
     using Clock=std::chrono::steady_clock;using Ms=std::chrono::milliseconds;
@@ -435,6 +565,8 @@ int main(){
     test_status_freshness();test_local_queue_age();test_playback_first_byte_admission();
     test_frame_ledger();
     test_queue_model();
+    test_fixed_queue_boundary();
+    test_allocation_free_pcm_and_wire();
     std::array<uint8_t,max_payload> pcm{};pcm[0]=0x5a;pcm.back()=0x9c;
     auto a=packet({Kind::Playback,2,480,0},pcm.data());
     auto b=packet({Kind::Status,1,0,3});

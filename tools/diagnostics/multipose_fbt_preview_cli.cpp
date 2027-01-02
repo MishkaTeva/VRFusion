@@ -1,7 +1,7 @@
 // B1 offline explicit-input preview. No device, calibration, persistence or network.
 #include "../../driver_vrfusion/src/multipose_fbt_calibration.h"
+#include "manual_input.h"
 #include <array>
-#include <charconv>
 #include <cmath>
 #include <cstdint>
 #include <iomanip>
@@ -28,78 +28,23 @@ constexpr uint64_t kMaxCaptureSpanMs=600000;
 constexpr double kMaxCoordinateM=100.;
 constexpr double kMinAxisCosine=0.984807753012208; // cos(10 degrees), conservative offline hold
 
-enum class Read { Line, End, Invalid };
-Read readLine(std::istream& stream,std::string& line,size_t& total){
-    line.clear();
-    for(;;){
-        const int c=stream.get();
-        if(c==std::char_traits<char>::eof())
-            return stream.eof()&&!stream.bad()&&line.empty()?Read::End:Read::Invalid;
-        if(++total>kMaxTotal)return Read::Invalid;
-        if(c=='\n'){
-            if(!line.empty()&&line.back()=='\r')line.pop_back();
-            return Read::Line;
-        }
-        if(line.size()>=kMaxLine||(!line.empty()&&line.back()=='\r')||
-                (c!='\r'&&(c<0x20||c>0x7e)))return Read::Invalid;
-        line.push_back(static_cast<char>(c));
-    }
+namespace parse=vrfusion_diag::manual_input;
+using Read=parse::Read;
+Read readLine(std::istream& input,std::string& line,std::size_t& total){
+    return parse::read_line(input,line,total,kMaxLine,kMaxTotal);
+}
+template<std::size_t N>
+bool split(std::string_view line,std::array<std::string_view,N>& fields){
+    return parse::split_exact(line,fields,kMaxToken);
 }
 
-bool split(std::string_view line,std::array<std::string_view,kFields>& fields){
-    size_t start=0;
-    for(size_t i=0;i<fields.size();++i){
-        size_t end=line.find(' ',start);
-        if(i+1==fields.size()){
-            if(end!=std::string_view::npos)return false;
-            end=line.size();
-        }else if(end==std::string_view::npos)return false;
-        if(end<=start||end-start>kMaxToken)return false;
-        fields[i]=line.substr(start,end-start);
-        start=end+1;
-    }
-    return true;
-}
-bool digit(char c){return c>='0'&&c<='9';}
-bool positiveInteger(std::string_view token,uint64_t& value){
-    if(token.empty()||token.size()>20||token.front()<'1'||token.front()>'9')return false;
-    for(char c:token)if(!digit(c))return false;
-    const auto parsed=std::from_chars(token.data(),token.data()+token.size(),value);
-    return parsed.ec==std::errc{}&&parsed.ptr==token.data()+token.size()&&value>0;
-}
-// Strict decimal/exponent grammar; reject nonzero underflow, overflow and
-// partial parse, including the subsequent conversion to the native float type.
-bool real(std::string_view token,double maxAbs,float& value){
-    if(token.empty())return false;
-    size_t i=0,digits=0;bool nonzero=false;
-    if(token[i]=='+'||token[i]=='-')++i;
-    while(i<token.size()&&digit(token[i])){nonzero|=token[i]!='0';++digits;++i;}
-    if(i<token.size()&&token[i]=='.'){
-        ++i;
-        while(i<token.size()&&digit(token[i])){nonzero|=token[i]!='0';++digits;++i;}
-    }
-    if(!digits)return false;
-    if(i<token.size()&&(token[i]=='e'||token[i]=='E')){
-        ++i;
-        if(i<token.size()&&(token[i]=='+'||token[i]=='-'))++i;
-        const auto start=i;
-        while(i<token.size()&&digit(token[i]))++i;
-        if(i==start)return false;
-    }
-    if(i!=token.size())return false;
-    double parsed=0.;std::istringstream parser{std::string(token)};
-    parser.imbue(std::locale::classic());parser>>std::noskipws>>parsed;
-    if(parser.fail()||!parser.eof()||!std::isfinite(parsed)||std::abs(parsed)>maxAbs)return false;
-    value=static_cast<float>(parsed);
-    return std::isfinite(value)&&(!nonzero||value!=0.f);
-}
 bool point(const std::array<std::string_view,kFields>& fields,size_t& pos,double bound,FbtPoint3& v){
-    return real(fields[pos++],bound,v.x)&&real(fields[pos++],bound,v.y)&&real(fields[pos++],bound,v.z);
+    return parse::finite_float(fields[pos++],bound,v.x)&&parse::finite_float(fields[pos++],bound,v.y)&&parse::finite_float(fields[pos++],bound,v.z);
 }
 
 bool decode(std::string_view line,uint64_t& epoch,MultiPoseSample& sample){
     std::array<std::string_view,kFields> f{};
-    if(!split(line,f)||!positiveInteger(f[0],epoch)||!positiveInteger(f[1],sample.timestampMs))return false;
+    if(!split(line,f)||!parse::positive_integer(f[0],epoch)||!parse::positive_integer(f[1],sample.timestampMs))return false;
     if(f[2]=="tpose")sample.kind=CalibrationPoseKind::TPose;
     else if(f[2]=="half_squat")sample.kind=CalibrationPoseKind::HalfSquat;
     else if(f[2]=="step")sample.kind=CalibrationPoseKind::Step;

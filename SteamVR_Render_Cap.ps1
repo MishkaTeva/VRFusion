@@ -169,11 +169,20 @@ function Restore-RenderCapRecord($Paths,$Record,$Api=$null,[scriptblock]$Heartbe
     } finally { if ($ownedApi) { $ownedApi.Dispose() } }
 }
 
-function Recover-RenderCapLease($Paths, [switch]$CurrentOwner, $Api=$null, [scriptblock]$Heartbeat) {
+function Recover-RenderCapLease($Paths, [switch]$CurrentOwner, $Api=$null, [scriptblock]$Heartbeat,
+    [int]$ExpectedOwnerPid=0, [string]$ExpectedOwnerTicks) {
+    $expected=$PSBoundParameters.ContainsKey('ExpectedOwnerPid') -or $PSBoundParameters.ContainsKey('ExpectedOwnerTicks')
+    if ($expected -and ($CurrentOwner -or $ExpectedOwnerPid -lt 1 -or $ExpectedOwnerTicks -cnotmatch '\A[1-9][0-9]{0,18}\z')) {
+        throw 'Render ceiling recovery requires one exact expected owner identity.'
+    }
     $mutex=Enter-RenderCapMutex $Heartbeat
     try {
         $r=Read-RenderCapJournal $Paths
         if (!$r) { return }
+        # A watchdog's outer journal read can race a replacement lease before
+        # this mutex is acquired. Recheck both identity fields here, before
+        # inspecting the new process, opening OpenVR, or deleting any record.
+        if ($expected -and ($r.OwnerPid -ne $ExpectedOwnerPid -or [string]$r.OwnerTicks -cne $ExpectedOwnerTicks)) { return }
         if (!$CurrentOwner -and (Test-RenderCapOwner $r)) { throw 'Another VRFusion render ceiling lease is active.' }
         if ($CurrentOwner -and ($r.OwnerPid -ne $PID -or !(Test-RenderCapOwner $r))) { throw 'Render ceiling lease owner differs; no setting modified.' }
         Restore-RenderCapRecord $Paths $r $Api $Heartbeat

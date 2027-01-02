@@ -32,7 +32,9 @@ while ($clock.Elapsed.TotalSeconds -lt 30) {
         # Native recovery-only mode has waited on the pinned process handle;
         # independently reject a live matching owner before touching settings.
         if (Test-RenderCapOwner $owner) { exit 1 }
-        Recover-RenderCapLease $paths
+        # Repeat the exact identity comparison under the recovery mutex;
+        # a stale watchdog must not restore a successor's lease.
+        Recover-RenderCapLease $paths -ExpectedOwnerPid $OwnerPid -ExpectedOwnerTicks $OwnerTicks
         exit 0
     } catch { Start-Sleep -Milliseconds 1000 }
 }

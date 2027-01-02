@@ -1,13 +1,12 @@
 // L1 explicit-input advisory only. No device, calibration, persistence or network.
 #include "../../driver_vrfusion/src/fbt_twist_axis.h"
+#include "manual_input.h"
 #include <array>
-#include <charconv>
 #include <cmath>
 #include <cstdint>
 #include <iomanip>
 #include <iostream>
 #include <locale>
-#include <sstream>
 #include <string>
 #include <string_view>
 #ifdef _WIN32
@@ -38,80 +37,22 @@ struct Input {
     std::array<Sample,FbtTwistAxisCalibrator::kMaxHistory> samples{};
     unsigned count=0;
 };
-enum class Read { Line, End, Invalid };
-
+namespace parse=vrfusion_diag::manual_input;
+using Read=parse::Read;
 Read readLine(std::istream& input,std::string& line,std::size_t& total){
-    line.clear();
-    for(;;){
-        const int c=input.get();
-        if(c==std::char_traits<char>::eof())
-            return input.eof()&&!input.bad()&&line.empty()?Read::End:Read::Invalid;
-        if(++total>kMaxTotal)return Read::Invalid;
-        if(c=='\n'){
-            if(!line.empty()&&line.back()=='\r')line.pop_back();
-            return Read::Line;
-        }
-        if(line.size()>=kMaxLine||(!line.empty()&&line.back()=='\r')
-                ||(c!='\r'&&(c<0x20||c>0x7e)))return Read::Invalid;
-        line.push_back(static_cast<char>(c));
-    }
+    return parse::read_line(input,line,total,kMaxLine,kMaxTotal);
 }
-
 template<std::size_t N>
 bool split(std::string_view line,std::array<std::string_view,N>& fields){
-    std::size_t start=0;
-    for(std::size_t i=0;i<N;++i){
-        std::size_t end=line.find(' ',start);
-        if(i+1==N){
-            if(end!=std::string_view::npos)return false;
-            end=line.size();
-        }else if(end==std::string_view::npos)return false;
-        if(end<=start||end-start>kMaxToken)return false;
-        fields[i]=line.substr(start,end-start);
-        start=end+1;
-    }
-    return true;
-}
-bool digit(char c){return c>='0'&&c<='9';}
-bool positiveInteger(std::string_view token,uint64_t& value){
-    if(token.empty()||token.size()>20||token.front()<'1'||token.front()>'9')return false;
-    for(char c:token)if(!digit(c))return false;
-    const auto parsed=std::from_chars(token.data(),token.data()+token.size(),value);
-    return parsed.ec==std::errc{}&&parsed.ptr==token.data()+token.size()&&value>0;
+    return parse::split_exact(line,fields,kMaxToken);
 }
 
-// Explicit finite decimal/exponent grammar; no NaN/Inf, hex, suffix,
-// comma decimal, partial parse or nonzero underflow. Classic locale only.
-bool finiteDecimal(std::string_view token,double& value){
-    if(token.empty())return false;
-    std::size_t i=0,digits=0;
-    bool nonzero=false;
-    if(token[i]=='+'||token[i]=='-')++i;
-    while(i<token.size()&&digit(token[i])){nonzero|=token[i]!='0';++digits;++i;}
-    if(i<token.size()&&token[i]=='.'){
-        ++i;
-        while(i<token.size()&&digit(token[i])){nonzero|=token[i]!='0';++digits;++i;}
-    }
-    if(!digits)return false;
-    if(i<token.size()&&(token[i]=='e'||token[i]=='E')){
-        ++i;
-        if(i<token.size()&&(token[i]=='+'||token[i]=='-'))++i;
-        const auto start=i;
-        while(i<token.size()&&digit(token[i]))++i;
-        if(i==start)return false;
-    }
-    if(i!=token.size())return false;
-    std::istringstream parser{std::string(token)};
-    parser.imbue(std::locale::classic());
-    parser>>std::noskipws>>value;
-    return !parser.fail()&&parser.eof()&&std::isfinite(value)&&(!nonzero||value!=0.);
-}
 bool limb(std::string_view token){
     return token=="left_knee"||token=="right_knee"||token=="left_elbow"||token=="right_elbow";
 }
 template<std::size_t N>
 bool vec(const std::array<std::string_view,N>& fields,std::size_t start,LimbVec3& v){
-    return start+2<N&&finiteDecimal(fields[start],v.x)&&finiteDecimal(fields[start+1],v.y)&&finiteDecimal(fields[start+2],v.z);
+    return start+2<N&&parse::finite_decimal(fields[start],v.x)&&parse::finite_decimal(fields[start+1],v.y)&&parse::finite_decimal(fields[start+2],v.z);
 }
 
 bool readInput(std::istream& stream,Input& input){
@@ -120,7 +61,7 @@ bool readInput(std::istream& stream,Input& input){
     if(readLine(stream,line,total)!=Read::Line)return false;
     std::array<std::string_view,6> scope{};
     uint64_t expectedEpoch=0,lastMicros=0;
-    if(!split(line,scope)||scope[0]!="SCOPE"||!positiveInteger(scope[1],expectedEpoch)
+    if(!split(line,scope)||scope[0]!="SCOPE"||!parse::positive_integer(scope[1],expectedEpoch)
             ||!limb(scope[2])||!vec(scope,3,input.signHint))return false;
     // Copy only the known limb category before reusing the bounded line buffer.
     const std::string expectedLimb(scope[2]);
@@ -131,9 +72,9 @@ bool readInput(std::istream& stream,Input& input){
         std::array<std::string_view,10> fields{};
         uint64_t epoch=0,micros=0;
         Sample sample{};
-        if(!split(line,fields)||fields[0]!="SAMPLE"||!positiveInteger(fields[1],epoch)
+        if(!split(line,fields)||fields[0]!="SAMPLE"||!parse::positive_integer(fields[1],epoch)
                 ||epoch!=expectedEpoch||fields[2]!=expectedLimb
-                ||!positiveInteger(fields[3],micros)||micros<=lastMicros||micros>kMaxRelativeMicros
+                ||!parse::positive_integer(fields[3],micros)||micros<=lastMicros||micros>kMaxRelativeMicros
                 ||!vec(fields,4,sample.upper)||!vec(fields,7,sample.lower))return false;
         input.samples[input.count++]=sample;lastMicros=micros;
     }

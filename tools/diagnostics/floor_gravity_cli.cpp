@@ -1,5 +1,6 @@
 // F2 explicit independent floor/up-direction observation. No device or persistence.
 #include "floor_gravity_check.h"
+#include "manual_input.h"
 #include <array>
 #include <iomanip>
 #include <iostream>
@@ -20,50 +21,8 @@ constexpr std::string_view kHeader="VRFUSION_FLOOR_GRAVITY_V1";
 constexpr std::string_view kConsent="--independent-same-frame-vectors";
 constexpr std::size_t kMaxLine=192, kMaxToken=48;
 
-// Exactly one terminated printable ASCII line, LF or CRLF. Each read is
-// bounded; nothing ever searches a file or interprets a path from the input.
-bool readLine(std::istream& input,std::string& line){
-    line.clear();
-    for(;;){
-        const int c=input.get();
-        if(c==std::char_traits<char>::eof())return false;
-        if(c=='\n'){
-            if(!line.empty()&&line.back()=='\r')line.pop_back();
-            return true;
-        }
-        if(line.size()>=kMaxLine||(!line.empty()&&line.back()=='\r')||
-                (c!='\r'&&(c<0x20||c>0x7e)))return false;
-        line.push_back(static_cast<char>(c));
-    }
-}
-bool digit(char c){return c>='0'&&c<='9';}
-
-// Full decimal/exponent grammar, classic locale, finite value; reject
-// nonzero underflow to zero as well as overflows, NaN and infinity.
-bool finiteDecimal(std::string_view token,double& value){
-    if(token.empty()||token.size()>kMaxToken)return false;
-    std::size_t i=0,digits=0;
-    bool nonzero=false;
-    if(token[i]=='+'||token[i]=='-')++i;
-    while(i<token.size()&&digit(token[i])){nonzero|=token[i]!='0';++digits;++i;}
-    if(i<token.size()&&token[i]=='.'){
-        ++i;
-        while(i<token.size()&&digit(token[i])){nonzero|=token[i]!='0';++digits;++i;}
-    }
-    if(!digits)return false;
-    if(i<token.size()&&(token[i]=='e'||token[i]=='E')){
-        ++i;
-        if(i<token.size()&&(token[i]=='+'||token[i]=='-'))++i;
-        const auto start=i;
-        while(i<token.size()&&digit(token[i]))++i;
-        if(i==start)return false;
-    }
-    if(i!=token.size())return false;
-    std::istringstream parser{std::string(token)};
-    parser.imbue(std::locale::classic());
-    parser>>std::noskipws>>value;
-    return !parser.fail()&&parser.eof()&&std::isfinite(value)&&(!nonzero||value!=0.);
-}
+namespace parse=vrfusion_diag::manual_input;
+constexpr std::size_t kMaxTotal=3*(kMaxLine+2);
 
 bool vectorRow(std::string_view line,std::string_view label,d::FloorGravityVec3& vector){
     if(line.size()<=label.size()||line.substr(0,label.size())!=label||line[label.size()]!=' ')return false;
@@ -75,7 +34,7 @@ bool vectorRow(std::string_view line,std::string_view label,d::FloorGravityVec3&
             if(end!=std::string_view::npos)return false;
             end=line.size();
         }else if(end==std::string_view::npos)return false;
-        if(end<=start||!finiteDecimal(line.substr(start,end-start),values[i]))return false;
+        if(end<=start||!parse::finite_decimal(line.substr(start,end-start),values[i],kMaxToken))return false;
         start=end+1;
     }
     vector={values[0],values[1],values[2]};
@@ -83,10 +42,10 @@ bool vectorRow(std::string_view line,std::string_view label,d::FloorGravityVec3&
 }
 
 bool readVectors(std::istream& input,d::FloorGravityVec3& floor,d::FloorGravityVec3& imuUp){
-    std::string line;line.reserve(kMaxLine);
-    if(!readLine(input,line)||line!=kHeader)return false;
-    if(!readLine(input,line)||!vectorRow(line,"floor_normal",floor))return false;
-    if(!readLine(input,line)||!vectorRow(line,"imu_up",imuUp))return false;
+    std::string line;line.reserve(kMaxLine);std::size_t total=0;
+    if(parse::read_line(input,line,total,kMaxLine,kMaxTotal)!=parse::Read::Line||line!=kHeader)return false;
+    if(parse::read_line(input,line,total,kMaxLine,kMaxTotal)!=parse::Read::Line||!vectorRow(line,"floor_normal",floor))return false;
+    if(parse::read_line(input,line,total,kMaxLine,kMaxTotal)!=parse::Read::Line||!vectorRow(line,"imu_up",imuUp))return false;
     return input.get()==std::char_traits<char>::eof()&&input.eof()&&!input.bad();
 }
 

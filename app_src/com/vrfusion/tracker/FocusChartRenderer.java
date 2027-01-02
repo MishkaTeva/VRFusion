@@ -4,12 +4,18 @@ import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.Paint;
+import android.graphics.RectF;
 import android.graphics.Typeface;
 
 /** One fixed SDR raster, reused in both isolated eyes. No video or captured pixels. */
 final class FocusChartRenderer {
     private Bitmap chart;
     private final Paint imagePaint=new Paint(Paint.FILTER_BITMAP_FLAG);
+    // drawBitmap(left,top,paint) may additionally scale by bitmap/canvas
+    // density. An explicit destination keeps the fixed-pixel source centered
+    // regardless of density overrides, compatibility mode or display changes.
+    private static final float HALF_SOURCE=FocusChartSession.EYE_PIXELS*.5f;
+    private final RectF chartBounds=new RectF(-HALF_SOURCE,-HALF_SOURCE,HALF_SOURCE,HALF_SOURCE);
 
     void clear(){chart=null;} // let Android own any in-flight renderer references
 
@@ -42,13 +48,13 @@ final class FocusChartRenderer {
     }
 
     boolean draw(Canvas canvas,int width,int height,int padding,FocusChartSession.State state){
-        if(state==FocusChartSession.State.HIDDEN||width<=2*padding||height<=2*padding)return false;
+        if(state==null||state==FocusChartSession.State.HIDDEN)return false;
+        final int side=FocusChartSession.eyeSide(width,height,padding);
+        if(side<=0)return false;
         if(chart==null){
             try{chart=makeChart();}catch(RuntimeException|OutOfMemoryError unavailable){clear();return false;}
         }
-        final float side=Math.min((width-2f*padding)*.5f,height-2f*padding);
-        if(!Float.isFinite(side)||side<=0)return false;
-        final float left=(width-2f*side)*.5f,top=(height-side)*.5f;
+        final int left=FocusChartSession.centerOffset(width,2*side),top=FocusChartSession.centerOffset(height,side);
         final float scale=side/FocusChartSession.cropSide(state);
         canvas.drawColor(Color.BLACK);
         for(int eye=0;eye<2;eye++){
@@ -57,8 +63,7 @@ final class FocusChartRenderer {
             canvas.clipRect(x,top,x+side,top+side);
             canvas.translate(x+side*.5f,top+side*.5f);
             canvas.scale(scale,scale);
-            float center=FocusChartSession.EYE_PIXELS*.5f;
-            canvas.drawBitmap(chart,-center,-center,imagePaint);
+            canvas.drawBitmap(chart,null,chartBounds,imagePaint);
             canvas.restoreToCount(saved);
         }
         return true;

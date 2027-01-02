@@ -143,34 +143,34 @@ public final class AudioCaptureTest {
         long retryStamp = retryIntent.stamp();
         boolean[] permission = {true}, fresh = {true}, uncertain = {false};
         java.util.function.BooleanSupplier allowed = () -> retryIntent.current(retryStamp) && fresh[0];
-        equal(AudioCapture.Ownership.BUSY, attempt.attempt(occupied, allowed, () -> permission[0], () -> uncertain[0], 100));
-        equal(AudioCapture.Ownership.BUSY, attempt.attempt(occupied, allowed, () -> permission[0], () -> uncertain[0], 1150));
+        equal(AudioCapture.Ownership.BUSY, attempt.attempt(occupied, allowed, () -> permission[0], () -> uncertain[0], () -> 100));
+        equal(AudioCapture.Ownership.BUSY, attempt.attempt(occupied, allowed, () -> permission[0], () -> uncertain[0], () -> 1150));
         equal(true, occupied.get()); // never clear the former owner's flag
         occupied.set(false); // old worker proved release and surrendered ownership
-        equal(AudioCapture.Ownership.ACQUIRED, attempt.attempt(occupied, allowed, () -> permission[0], () -> uncertain[0], 1250));
+        equal(AudioCapture.Ownership.ACQUIRED, attempt.attempt(occupied, allowed, () -> permission[0], () -> uncertain[0], () -> 1250));
         equal(true, occupied.get());
 
         // The deadline is absolute; a later release cannot revive this attempt.
         attempt.reset();
-        equal(AudioCapture.Ownership.BUSY, attempt.attempt(occupied, allowed, () -> permission[0], () -> uncertain[0], 3000));
+        equal(AudioCapture.Ownership.BUSY, attempt.attempt(occupied, allowed, () -> permission[0], () -> uncertain[0], () -> 3000));
         occupied.set(false);
-        equal(AudioCapture.Ownership.UNAVAILABLE, attempt.attempt(occupied, allowed, () -> permission[0], () -> uncertain[0], 5000));
+        equal(AudioCapture.Ownership.UNAVAILABLE, attempt.attempt(occupied, allowed, () -> permission[0], () -> uncertain[0], () -> 5000));
         equal(false, occupied.get());
-        equal(AudioCapture.Ownership.UNAVAILABLE, attempt.attempt(occupied, allowed, () -> permission[0], () -> uncertain[0], 5001));
+        equal(AudioCapture.Ownership.UNAVAILABLE, attempt.attempt(occupied, allowed, () -> permission[0], () -> uncertain[0], () -> 5001));
 
         // Permission denial and uncertain cleanup are terminal, not retryable.
         attempt.reset();
         permission[0] = false;
-        equal(AudioCapture.Ownership.UNAVAILABLE, attempt.attempt(occupied, allowed, () -> permission[0], () -> uncertain[0], 6000));
+        equal(AudioCapture.Ownership.UNAVAILABLE, attempt.attempt(occupied, allowed, () -> permission[0], () -> uncertain[0], () -> 6000));
         permission[0] = true;
-        equal(AudioCapture.Ownership.UNAVAILABLE, attempt.attempt(occupied, allowed, () -> permission[0], () -> uncertain[0], 6001));
+        equal(AudioCapture.Ownership.UNAVAILABLE, attempt.attempt(occupied, allowed, () -> permission[0], () -> uncertain[0], () -> 6001));
         equal(false, occupied.get());
         attempt.reset();
         occupied.set(true);
-        equal(AudioCapture.Ownership.BUSY, attempt.attempt(occupied, allowed, () -> permission[0], () -> uncertain[0], 7000));
+        equal(AudioCapture.Ownership.BUSY, attempt.attempt(occupied, allowed, () -> permission[0], () -> uncertain[0], () -> 7000));
         uncertain[0] = true;
         occupied.set(false);
-        equal(AudioCapture.Ownership.UNAVAILABLE, attempt.attempt(occupied, allowed, () -> permission[0], () -> uncertain[0], 7100));
+        equal(AudioCapture.Ownership.UNAVAILABLE, attempt.attempt(occupied, allowed, () -> permission[0], () -> uncertain[0], () -> 7100));
         equal(false, occupied.get());
 
         // If uncertainty appears during handoff, the new, unused flag is released.
@@ -178,32 +178,32 @@ public final class AudioCaptureTest {
         uncertain[0] = false;
         int[] checks = {0};
         equal(AudioCapture.Ownership.UNAVAILABLE, attempt.attempt(occupied, allowed, () -> permission[0],
-                () -> ++checks[0] == 2, 8000));
+                () -> ++checks[0] == 2, () -> 8000));
         equal(false, occupied.get());
-        equal(AudioCapture.Ownership.UNAVAILABLE, attempt.attempt(occupied, allowed, () -> permission[0], () -> false, 8001));
+        equal(AudioCapture.Ownership.UNAVAILABLE, attempt.attempt(occupied, allowed, () -> permission[0], () -> false, () -> 8001));
 
         // Permission revoked immediately after acquisition is also terminal.
         attempt.reset();
         checks[0] = 0;
         equal(AudioCapture.Ownership.UNAVAILABLE, attempt.attempt(occupied, allowed,
-                () -> ++checks[0] == 1, () -> false, 8500));
+                () -> ++checks[0] == 1, () -> false, () -> 8500));
         equal(false, occupied.get());
         equal(AudioCapture.Ownership.UNAVAILABLE, attempt.attempt(occupied, allowed,
-                () -> true, () -> false, 8501));
+                () -> true, () -> false, () -> 8501));
 
         // A stale lease or off/on stamp cannot acquire even after old ownership clears.
         attempt.reset();
         fresh[0] = false;
-        equal(AudioCapture.Ownership.REVOKED, attempt.attempt(occupied, allowed, () -> permission[0], () -> false, 9000));
+        equal(AudioCapture.Ownership.REVOKED, attempt.attempt(occupied, allowed, () -> permission[0], () -> false, () -> 9000));
         fresh[0] = true;
         retryIntent.setWanted(false);
         retryIntent.setWanted(true);
-        equal(AudioCapture.Ownership.REVOKED, attempt.attempt(occupied, allowed, () -> permission[0], () -> false, 9001));
+        equal(AudioCapture.Ownership.REVOKED, attempt.attempt(occupied, allowed, () -> permission[0], () -> false, () -> 9001));
         equal(false, occupied.get());
         long newStamp = retryIntent.stamp();
         attempt.reset();
         equal(AudioCapture.Ownership.ACQUIRED, attempt.attempt(occupied, () -> retryIntent.current(newStamp),
-                () -> permission[0], () -> false, 9002));
+                () -> permission[0], () -> false, () -> 9002));
         equal(true, occupied.get());
 
         // Revocation concurrent with acquisition cannot leave the new unused flag held.
@@ -211,7 +211,65 @@ public final class AudioCaptureTest {
         attempt.reset();
         checks[0] = 0;
         equal(AudioCapture.Ownership.REVOKED, attempt.attempt(occupied, () -> ++checks[0] == 1,
-                () -> true, () -> false, 10000));
+                () -> true, () -> false, () -> 10000));
+        equal(false, occupied.get());
+        // A waiter samples just before the deadline, then permission checking
+        // stalls and the old owner finishes release exactly at the deadline.
+        // RED on the old long-now implementation: ACQUIRED, occupied=true.
+        occupied.set(true);
+        attempt.reset();
+        java.util.concurrent.atomic.AtomicLong clock = new java.util.concurrent.atomic.AtomicLong(100);
+        equal(AudioCapture.Ownership.BUSY, attempt.attempt(occupied, () -> true,
+                () -> true, () -> false, clock::get));
+        clock.set(2099);
+        checks[0] = 0;
+        equal(AudioCapture.Ownership.UNAVAILABLE, attempt.attempt(occupied, () -> true, () -> {
+            if (checks[0]++ == 0) { clock.set(2100); occupied.set(false); }
+            return true;
+        }, () -> false, clock::get));
+        equal(2, checks[0]); // actual CAS succeeded, abandoned before native allocation
+        equal(false, occupied.get());
+        clock.set(2099);
+        equal(AudioCapture.Ownership.UNAVAILABLE, attempt.attempt(occupied, () -> true,
+                () -> true, () -> false, clock::get)); // rollback cannot revive terminal attempt
+        equal(false, occupied.get());
+
+        // Deadline starts at the actual busy observation, and only a fresh
+        // post-CAS time in the final eligible millisecond allows ownership.
+        occupied.set(true);
+        attempt.reset();
+        clock.set(3000);
+        equal(AudioCapture.Ownership.BUSY, attempt.attempt(occupied, () -> true,
+                () -> { clock.set(3010); return true; }, () -> false, clock::get));
+        occupied.set(false);
+        clock.set(5009);
+        equal(AudioCapture.Ownership.ACQUIRED, attempt.attempt(occupied, () -> true,
+                () -> true, () -> false, clock::get));
+        equal(true, occupied.get());
+
+        // Regressing or negative clock is terminal. A failed busy attempt
+        // must never clear the previous owner's slot; post-CAS rollback only
+        // clears the newly acquired empty reservation.
+        attempt.reset();
+        clock.set(6000);
+        equal(AudioCapture.Ownership.BUSY, attempt.attempt(occupied, () -> true,
+                () -> true, () -> false, clock::get));
+        clock.set(5999);
+        equal(AudioCapture.Ownership.UNAVAILABLE, attempt.attempt(occupied, () -> true,
+                () -> true, () -> false, clock::get));
+        equal(true, occupied.get());
+        occupied.set(false);
+        attempt.reset();
+        equal(AudioCapture.Ownership.UNAVAILABLE, attempt.attempt(occupied, () -> true,
+                () -> true, () -> false, () -> -1L));
+        equal(false, occupied.get());
+        attempt.reset();
+        clock.set(7000);
+        checks[0] = 0;
+        equal(AudioCapture.Ownership.UNAVAILABLE, attempt.attempt(occupied, () -> true, () -> {
+            if (++checks[0] == 2) clock.set(6999);
+            return true;
+        }, () -> false, clock::get));
         equal(false, occupied.get());
         System.out.println("Audio capture: partial cleanup, revocable opt-in, transfer, fail-closed quarantine and bounded ownership retry passed");
     }

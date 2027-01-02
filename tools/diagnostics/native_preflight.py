@@ -48,6 +48,7 @@ DETERMINISTIC = tuple(Fixture(p) for p in (
     'tests/test_pad_route.cpp',
     'tests/test_input_publish_retry.cpp',
     'tools/diagnostics/test_usb_topology_evidence.cpp',
+    'tools/diagnostics/test_manual_input.cpp',
     'tools/pc_audio/test_audio_soft_ramp.cpp',
     'tools/pc_audio/test_audio_drift_advisor.cpp',
     'tools/pc_audio/test_fractional_playback_resampler.cpp',

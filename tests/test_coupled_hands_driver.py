@@ -46,12 +46,13 @@ namespace vrfusion { enum class KinectAcquisition { ReadFailed, Timeout, WaitFai
 constexpr int WAIT_TIMEOUT=2;
 struct Stub {
     void Reset() {}
+    void ReleaseLocks() {}
     void Retire() {}
     void HoldHeadVelocity() {}
     void InterruptSkeletonWork() {}
     void Acquisition(vrfusion::KinectAcquisition,int) {}
     int jointShadow=0;
-} frameBudget, skeletonDiag, jointShadow, headMotion;
+} frameBudget, skeletonDiag, jointShadow, headMotion, legKinematicsGuard;
 Stub* g_hmd=nullptr;
 // The production loss branches also retire the timed measured-elbow preview.
 // Keep those statements in the extracted replay, with independently observable

@@ -45,6 +45,50 @@ fn render(reading:Option<Activity>,pointer:Option<Pointer>,hint:PointerHint)->Ca
     }
     c
 }
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+struct Content { reading:Option<Activity>, pointer:Option<Pointer>, hint:PointerHint }
+
+// Own the exact last uploaded image and visible state. If an F1 receipt or
+// C5 lease becomes invalid in a blocking render/backend call, hide the old
+// image and invalidate the cache; a new observation can present the menu on
+// the next tick without reconnecting the optional F1 link.
+struct Surface { content:Option<Content>, shown:bool }
+impl Surface {
+    fn hide(&mut self,vr:&impl TextureBackend,h:u64)->bool {
+        self.content=None;
+        if self.shown {
+            if vr.hide(h)!=0{return false;}
+            self.shown=false;
+        }
+        true
+    }
+    fn abort(&mut self,vr:&impl TextureBackend,h:u64,generation:u64,current:&mut impl FnMut()->bool)->Option<bool> {
+        if vr.generation()!=generation {
+            let _=self.hide(vr,h);return Some(false);
+        }
+        let valid=current();
+        if vr.generation()!=generation {let _=self.hide(vr,h);return Some(false);}
+        if !valid{return Some(self.hide(vr,h));}
+        None
+    }
+    fn present(&mut self,vr:&impl TextureBackend,h:u64,generation:u64,content:Content,mut current:impl FnMut()->bool)->bool {
+        if let Some(ok)=self.abort(vr,h,generation,&mut current){return ok;}
+        if self.content!=Some(content) {
+            let pixels=render(content.reading,content.pointer,content.hint);
+            if let Some(ok)=self.abort(vr,h,generation,&mut current){return ok;}
+            if vr.upload(h,&pixels.buf,W as u32,H as u32)!=0{return false;}
+            if let Some(ok)=self.abort(vr,h,generation,&mut current){return ok;}
+            self.content=Some(content);
+        }
+        if !self.shown {
+            if let Some(ok)=self.abort(vr,h,generation,&mut current){return ok;}
+            if vr.show(h)!=0{return false;}
+            self.shown=true;
+        }
+        if let Some(ok)=self.abort(vr,h,generation,&mut current){return ok;}
+        true
+    }
+}
 struct Reading{source:Source,filter:Filter,dirty:bool,window:bool}
 impl Reading{
     fn update(&mut self,vr:&VrOverlayApi,h:u64,client:&Client,epoch:u64)->bool{
@@ -69,7 +113,7 @@ impl Reading{
         true
     }
 }
-pub struct Panel{handle:u64,generation:u64,client:Client,shown:bool,reading:Option<Reading>,last_reading:Option<Activity>,companion:Option<companion_client::Client>,pointer_window:companion_client::Window,last_pointer:Option<Pointer>,last_hint:PointerHint,visible_epoch:Option<u64>}
+pub struct Panel{handle:u64,generation:u64,client:Client,surface:Surface,reading:Option<Reading>,companion:Option<companion_client::Client>,pointer_window:companion_client::Window,visible_epoch:Option<u64>}
 impl Panel {
     pub fn start(vr:&VrOverlayApi,c:Config,token:Option<[u8;16]>)->Option<Self>{
         if c.companion_port.is_some()!=token.is_some(){return None;}
@@ -83,7 +127,7 @@ impl Panel {
         if !configured{vr.set_alpha(h,0.);vr.hide(h);vr.clear(h);vr.destroy_overlay(h);return None;}
         // Only a successfully configured hidden panel may acquire the driver lease.
         let companion=c.companion_port.zip(token).map(|(port,token)|companion_client::Client::start(port,token));
-        Some(Self{handle:h,generation,client:Client::start(c),shown:false,reading,last_reading:reading_display,companion,pointer_window:companion_client::Window::default(),last_pointer:None,last_hint:hint,visible_epoch:None})
+        Some(Self{handle:h,generation,client:Client::start(c),surface:Surface{content:Some(Content{reading:reading_display,pointer:None,hint}),shown:false},reading,companion,pointer_window:companion_client::Window::default(),visible_epoch:None})
     }
     pub fn status(&self)->&'static str{if !self.client.healthy(){"retired"}else if self.client.armed(){"armed"}else{"pending"}}
     pub fn reading_status(&self)->&'static str{match &self.reading{None=>"off",Some(r) if r.filter.retired()=>"retired",Some(_)=>"ready"}}
@@ -93,7 +137,7 @@ impl Panel {
         self.visible_epoch=epoch;self.pointer_window.close();
         // A hidden lease can have ended and restarted while rendering was
         // blocked. Hide the former texture and restore exact pose first.
-        if self.shown{if vr.hide(self.handle)!=0{return false;}self.shown=false;}
+        if !self.surface.hide(vr,self.handle){return false;}
         if let Some(r)=&mut self.reading{if !r.window_closed(vr,self.handle){return false;}}
         true
     }
@@ -112,27 +156,30 @@ impl Panel {
         if !self.client.healthy()||self.generation!=vr.generation(){return false;}
         let epoch=self.client.visible_window();
         if !self.sync_window(vr,epoch){return false;}
-        if let Some(id)=epoch{if let Some(r)=&mut self.reading{if !r.update(vr,self.handle,&self.client,id){return false;}}}
+        // Hidden windows need a heartbeat, not pointer samples and texture
+        // redraws. Opening a new window resets pointer/reading authority.
+        let Some(id)=epoch else{return self.finish_frame(vr,epoch);};
+        if let Some(r)=&mut self.reading{if !r.update(vr,self.handle,&self.client,id){return false;}}
         if self.client.visible_window()!=epoch{return self.finish_frame(vr,epoch);}
-        // The real request must start within this visible C5 window, and
-        // verified neutral must precede any active pointer in that window.
-        // No OS/game input path. Closing or loss retires presentation state.
-        let pointer=self.companion.as_ref().and_then(|c|c.window_pointer(&mut self.pointer_window,epoch));
-        let reading=self.reading.as_ref().map(|r|r.filter.activity());
-        let hint=PointerHint::observe(self.companion.as_ref().map(companion_client::Client::status),self.pointer_window.neutral_ready(),pointer.is_some());
-        let pointer=pointer.filter(|_|hint==PointerHint::Active);
-        if reading!=self.last_reading||pointer!=self.last_pointer||hint!=self.last_hint{
-            let pixels=render(reading,pointer,hint);
-            if vr.upload(self.handle,&pixels.buf,W as u32,H as u32)!=0||vr.generation()!=self.generation{return false;}
-            self.last_reading=reading;self.last_pointer=pointer;self.last_hint=hint;
+        // Single F1 observation: pointer and ready/release/offline hint must
+        // agree. Only a verified active sample carries presentation proof.
+        let sample=self.companion.as_ref().map(|c|c.observe_window(&mut self.pointer_window,epoch));
+        let active=sample.as_ref().and_then(|s|s.active);
+        let hint=PointerHint::observe(sample.as_ref().map(|s|s.status),sample.as_ref().is_some_and(|s|s.neutral),active.is_some());
+        let active=active.filter(|_|hint==PointerHint::Active);
+        let content=Content{reading:self.reading.as_ref().map(|r|r.filter.activity()),pointer:active.map(|a|a.pointer),hint};
+        let menu=&self.client;let companion=&self.companion;let window=&mut self.pointer_window;
+        let current=||menu.visible_window()==epoch&&active.is_none_or(|a|companion.as_ref().is_some_and(|c|c.presentation_current(window,a)));
+        if !self.surface.present(vr,self.handle,self.generation,content,current){return false;}
+        if !self.finish_frame(vr,epoch){return false;}
+        // Recheck the presentation after renewing the render heartbeat as
+        // well. An expired/changed F1 touch suppresses the panel image until
+        // the next receipt; it does not end an otherwise valid C5 lease.
+        if self.client.visible_window()!=epoch{return self.sync_window(vr,None);}
+        if self.surface.shown&&active.is_some_and(|a|!self.companion.as_ref().is_some_and(|c|c.presentation_current(&mut self.pointer_window,a))){
+            return self.surface.hide(vr,self.handle);
         }
-        // Upload can block; never show that texture under a different lease.
-        if self.client.visible_window()!=epoch{return self.finish_frame(vr,epoch);}
-        if epoch.is_some()&&!self.shown{
-            if vr.show(self.handle)!=0{return false;}
-            self.shown=true;
-        }
-        self.finish_frame(vr,epoch)
+        true
     }
     pub fn close(mut self,vr:&VrOverlayApi)->bool{
         self.client.cancel();if let Some(c)=&self.companion{c.cancel();}
@@ -187,5 +234,68 @@ impl Panel {
             let i=(y*W+x)*4;assert_eq!(&c.buf[i..i+4],&active.buf[i..i+4]);
         }}}
     }
+}
+
+#[derive(Default)]struct MockSurface{
+    calls:std::cell::RefCell<Vec<&'static str>>,fresh:std::cell::Cell<bool>,
+    invalidate_on:std::cell::Cell<Option<&'static str>>,gen:std::cell::Cell<u64>,
+    bump_on:std::cell::Cell<Option<&'static str>>,fail_hide:std::cell::Cell<bool>,
+}
+impl MockSurface{
+    fn healthy()->Self{Self{fresh:std::cell::Cell::new(true),..Self::default()}}
+    fn call(&self,name:&'static str)->i32{
+        self.calls.borrow_mut().push(name);
+        if self.invalidate_on.get()==Some(name){self.invalidate_on.set(None);self.fresh.set(false);}
+        if self.bump_on.get()==Some(name){self.bump_on.set(None);self.gen.set(self.gen.get()+1);}
+        i32::from(name=="hide"&&self.fail_hide.get())
+    }
+    fn take(&self)->Vec<&'static str>{std::mem::take(&mut *self.calls.borrow_mut())}
+}
+impl TextureBackend for MockSurface{
+    fn generation(&self)->u64{self.gen.get()}
+    fn upload(&self,_:u64,pixels:&[u8],w:u32,h:u32)->i32{assert_eq!((w,h,pixels.len()),(W as u32,H as u32,W*H*4));self.call("upload")}
+    fn alpha(&self,_:u64,_:f32)->i32{self.call("alpha")}
+    fn show(&self,_:u64)->i32{self.call("show")}
+    fn hide(&self,_:u64)->i32{self.call("hide")}
+    fn clear(&self,_:u64)->i32{self.call("clear")}
+}
+fn active_content(x:u16)->Content{Content{reading:None,pointer:Some(Pointer{x,y:10}),hint:PointerHint::Active}}
+fn waiting_content()->Content{Content{reading:None,pointer:None,hint:PointerHint::Waiting}}
+#[test]fn expired_pointer_is_never_shown_after_blocked_upload_and_show(){
+    for (stage,expected) in [("upload",vec!["upload"]),("show",vec!["upload","show","hide"])]{
+        let vr=MockSurface::healthy();let mut surface=Surface{content:None,shown:false};
+        vr.invalidate_on.set(Some(stage));assert!(surface.present(&vr,1,0,active_content(1),||vr.fresh.get()));
+        assert_eq!(vr.take(),expected);assert!(!surface.shown&&surface.content.is_none());
+        // Other menu functionality continues on the next verified frame;
+        // stale uploaded coordinates cannot be shown from the cache.
+        vr.fresh.set(true);assert!(surface.present(&vr,1,0,waiting_content(),||true));
+        assert_eq!(vr.take(),["upload","show"]);assert!(surface.shown);
+    }
+}
+#[test]fn already_visible_pointer_is_hidden_on_upload_or_cached_authority_loss(){
+    let vr=MockSurface::healthy();let mut surface=Surface{content:None,shown:false};
+    assert!(surface.present(&vr,1,0,active_content(1),||true));assert_eq!(vr.take(),["upload","show"]);
+    assert!(surface.present(&vr,1,0,active_content(1),||true));assert!(vr.take().is_empty());
+    // New pointer upload while the old texture is visible.
+    vr.invalidate_on.set(Some("upload"));assert!(surface.present(&vr,1,0,active_content(2),||vr.fresh.get()));
+    assert_eq!(vr.take(),["upload","hide"]);assert!(!surface.shown&&surface.content.is_none());
+    vr.fresh.set(true);assert!(surface.present(&vr,1,0,active_content(2),||true));assert_eq!(vr.take(),["upload","show"]);
+    // Cached coordinate, authority goes away without new pixels.
+    let mut checks=0;
+    assert!(surface.present(&vr,1,0,active_content(2),||{checks+=1;checks<2}));
+    assert_eq!(vr.take(),["hide"]);assert!(!surface.shown&&surface.content.is_none());
+}
+#[test]fn render_expiry_prevents_submission_and_hide_failure_or_generation_change_retires(){
+    let vr=MockSurface::healthy();let mut surface=Surface{content:None,shown:false};
+    let mut checks=0;
+    assert!(surface.present(&vr,1,0,active_content(1),||{checks+=1;checks<2}));
+    assert!(vr.take().is_empty());assert!(!surface.shown&&surface.content.is_none());
+    assert!(surface.present(&vr,1,0,active_content(1),||true));vr.take();
+    vr.fail_hide.set(true);
+    assert!(!surface.present(&vr,1,0,active_content(1),||false));assert_eq!(vr.take(),["hide"]);
+    assert!(surface.content.is_none());assert!(surface.shown); // no false hide acknowledgement
+    vr.fail_hide.set(false);assert!(surface.hide(&vr,1));assert_eq!(vr.take(),["hide"]);
+    vr.bump_on.set(Some("show"));assert!(!surface.present(&vr,1,0,active_content(1),||true));
+    assert_eq!(vr.take(),["upload","show","hide"]);assert!(!surface.shown&&surface.content.is_none());
 }
 }

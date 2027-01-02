@@ -13,6 +13,7 @@
 #include "gpu_stream_protocol.h"
 #include "../../driver_vrfusion/src/frame_telemetry.h"
 #include "stream_policy.h"
+#include "pressure_bitrate_nvenc.h"
 #include "scene_rate.h"
 #include "adapter_affinity.h"
 #include "native_device_loss.h"
@@ -43,7 +44,6 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
-#include <deque>
 #include <iomanip>
 #include <iostream>
 #include <numeric>
@@ -82,6 +82,7 @@ static double ms(Clock::duration d){return std::chrono::duration<double,std::mil
 static LONG64 ticks(){LARGE_INTEGER t{};QueryPerformanceCounter(&t);return t.QuadPart;}
 struct Args{std::wstring host,stopFile,codec=L"hevc",hdr=L"off";int port=6004,bitrate=50,seconds=0;double fps=120;
  bool centerQp=false;
+ unsigned pressureBitrate=0;
  vrfusion::l4::session::Process l4Producer{}; // explicit independently identified local vrserver
  unsigned contrastPercent=0; // one explicit experimental session only
  // Trusted in-process selection only. No CLI flag may manufacture a peer ACK.
@@ -100,7 +101,7 @@ struct Args{std::wstring host,stopFile,codec=L"hevc",hdr=L"off";int port=6004,bi
 #endif
 };
 static bool L4Conflicts(const Args& a){
-    bool conflict=a.centerQp||a.contrastPercent||a.downscale.request.explicitOptIn||static_cast<bool>(a.downscale.current);
+    bool conflict=a.centerQp||a.contrastPercent||a.pressureBitrate||a.downscale.request.explicitOptIn||static_cast<bool>(a.downscale.current);
 #ifdef VRFUSION_H2_SELECTED_ADB
     conflict=conflict||a.h2PreviewEye||static_cast<bool>(a.selectedH2);
 #endif
@@ -115,7 +116,27 @@ static bool L4Conflicts(const Args& a){
 static bool L4Allowed(const Args& a){
     return vrfusion_native::l4::Allowed(a.l4Producer,a.codec==L"hevc",a.hdr==L"hdr10",!a.stopFile.empty(),L4Conflicts(a));
 }
+static bool PressureAllowed(const Args& a){
+    if(a.l4Producer.pid||a.centerQp||a.contrastPercent||a.downscale.request.explicitOptIn||a.downscale.current)return false;
+#ifdef VRFUSION_H2_SELECTED_ADB
+    if(a.h2PreviewEye||a.selectedH2)return false;
+#endif
+#ifdef VRFUSION_TEST_RECONFIGURE
+    if(a.testBitrate)return false;
+#endif
+#ifdef VRFUSION_TEST_DOWNSCALE
+    if(a.testDownscaleEye)return false;
+#endif
+    return !a.stopFile.empty()&&a.hdr==L"off"&&(a.codec==L"h264"||a.codec==L"hevc")&&
+           vrfusion_native::pressure::Allowed(a.bitrate,a.pressureBitrate,a.fps);
+}
 static Args parse(int argc,wchar_t**argv){Args a;for(int i=1;i<argc;i+=2){if(i+1==argc)throw std::invalid_argument("missing value");std::wstring k=argv[i],v=argv[i+1];size_t pos=0;
+    if(k==L"--experimental-pressure-bitrate"){
+      if(a.pressureBitrate)throw std::invalid_argument("duplicate pressure bitrate");
+      a.pressureBitrate=vrfusion_native::pressure::ParseTarget(v);
+      if(!a.pressureBitrate)throw std::invalid_argument("invalid pressure bitrate target");
+      continue;
+    }
     if(k==L"--experimental-l4-producer"){
       if(a.l4Producer.pid)throw std::invalid_argument("duplicate L4 producer");
       a.l4Producer=vrfusion_native::l4::ParseProducer(v);
@@ -183,6 +204,8 @@ static Args parse(int argc,wchar_t**argv){Args a;for(int i=1;i<argc;i+=2){if(i+1
         throw std::invalid_argument("center QP requires native H264 SDR CBR <=60 FPS, no other preview");
     }
     if(a.l4Producer.pid&&!L4Allowed(a))throw std::invalid_argument("L4 requires explicit owned HEVC base HDR10 without other previews");
+    if(a.pressureBitrate&&!PressureAllowed(a))
+        throw std::invalid_argument("pressure bitrate requires plain TCP SDR CBR 30..120 FPS and a lower target >=5 Mbps");
     return a;}
 // Keep the launcher recovery category stable while reporting the actual Winsock
 // stage and error. Configuration and socket setup errors remain hard failures.
@@ -244,11 +267,36 @@ struct Consumer{
  vrfusion_gpu_stream::geometry::Reader centerGeometry;
  vrfusion_native::AdapterKey producerAdapter{};
  vrfusion_native::NativePowerFence powerFence;
+ std::unique_ptr<vrfusion_native::pressure::Transition> pressure;
+ Clock::time_point pressureStarted{};
  std::unique_ptr<vrfusion_native::l4::Source> l4Source;
  std::unique_ptr<vrfusion_native::GpuL4AtlasP010> l4Converter;
  ComPtr<ID3D11Device> device;ComPtr<ID3D11DeviceContext> ctx;ComPtr<ID3D11Device1> dev1;ComPtr<IDXGIAdapter3> adapter3;vrfusion_native::VramBudgetGuard vramGuard;std::array<SlotIn,kSlots> slots;std::unique_ptr<vrfusion_native::GpuHdrP010> converter;std::unique_ptr<vrfusion_native::GpuHdr10PlusAnalysis> dynamicAnalysis;std::unique_ptr<vrfusion_native::GpuDoviLuma> doviAnalysis;std::unique_ptr<vrfusion_native::DoviRpu> doviRpu;uint64_t doviNormalized=0,doviLoggedEpoch=0;NV_ENC_BUFFER_FORMAT inputFormat=NV_ENC_BUFFER_FORMAT_ABGR;
  HMODULE dll=nullptr;NV_ENCODE_API_FUNCTION_LIST api{};void* enc=nullptr;NV_ENC_OUTPUT_PTR bitstream=nullptr;HANDLE event=nullptr,eos=nullptr;bool eventRegistered=false,eosRegistered=false,locked=false,abandoned=false;
- Sock tcp;NativePollWait pollWait;std::vector<char> packet;Clock::time_point deadline{},started{};LONG64 lastSeq=0;uint64_t sent=0,skipped=0,bytes=0;struct Stats{double total=0;uint64_t n=0;std::deque<double> recent;void push(double v){total+=v;++n;recent.push_back(v);if(recent.size()>600)recent.pop_front();}double mean()const{return n?total/n:0;}double p95()const{if(recent.empty())return 0;auto v=std::vector<double>(recent.begin(),recent.end());std::sort(v.begin(),v.end());return v[std::min(v.size()-1,v.size()*95/100)];}} lag,age;vrfusion_native::EpochPolicy epochs;vrfusion_telemetry::FrameCorrelator frameTelemetry;vrfusion_telemetry::SceneStageWindow sceneStages;vrfusion_native::SceneAgeDrops ageDrops;uint64_t ageDropSeq=0;vrfusion_native::SceneRateWindow sceneRate;uint64_t rateSeq=0;LARGE_INTEGER qpf{};
+ Sock tcp;NativePollWait pollWait;std::vector<char> packet;Clock::time_point deadline{},started{};LONG64 lastSeq=0;uint64_t sent=0,skipped=0,bytes=0;
+ struct Stats {
+  // Session-wide mean, but GPU_NATIVE_RESULT reports p95 over the last 600 frames.
+  std::array<double,600> recent{};
+  double total=0;
+  uint64_t n=0;
+
+  void push(double value) noexcept {
+   recent[n % recent.size()]=value;
+   total+=value;
+   ++n;
+  }
+  double mean() const noexcept {return n ? total/n : 0;}
+  double p95() const {
+   if(!n)return 0;
+   const auto count=static_cast<size_t>(std::min<uint64_t>(n,recent.size()));
+   auto values=recent;
+   // Preserve the original zero-based rank, which differs from StageWindow.
+   const auto rank=count*95/100;
+   std::nth_element(values.begin(),values.begin()+rank,values.begin()+count);
+   return values[rank];
+  }
+ } lag,age;
+ vrfusion_native::EpochPolicy epochs;vrfusion_telemetry::FrameCorrelator frameTelemetry;vrfusion_telemetry::SceneStageWindow sceneStages;vrfusion_native::SceneAgeDrops ageDrops;uint64_t ageDropSeq=0;vrfusion_native::SceneRateWindow sceneRate;uint64_t rateSeq=0;LARGE_INTEGER qpf{};
 #ifdef VRFUSION_TEST_RECONFIGURE
  // Test-only state: never included in the shipped consumer or launcher path.
  NV_ENC_CONFIG testCfg{};NV_ENC_INITIALIZE_PARAMS testInit{};LONG64 testEpoch=0;
@@ -435,6 +483,7 @@ struct Consumer{
 
   if(scale)checkScalePeer(Load64(&st->epoch));
   NV_ENC_INITIALIZE_PARAMS init{};init.version=NV_ENC_INITIALIZE_PARAMS_VER;init.encodeGUID=codec;init.presetGUID=NV_ENC_PRESET_P1_GUID;init.tuningInfo=NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY;init.encodeWidth=EncodeWidth();init.encodeHeight=EncodeHeight();init.darWidth=EncodeWidth();init.darHeight=EncodeHeight();init.frameRateNum=static_cast<uint32_t>(std::lround(a.fps*1000));init.frameRateDen=1000;init.enableEncodeAsync=1;init.enablePTD=1;init.encodeConfig=&cfg;init.maxEncodeWidth=EncodeWidth();init.maxEncodeHeight=EncodeHeight();check(api.nvEncInitializeEncoder(enc,&init),h264?"initialize H264 High SDR":(main10?"initialize HEVC Main10":"initialize HEVC Main SDR"));
+  preparePressure(init);
 #ifdef VRFUSION_TEST_RECONFIGURE
   if(a.testBitrate){
    req(api.nvEncGetEncodeCaps&&api.nvEncReconfigureEncoder,"test reconfigure API missing");
@@ -496,19 +545,22 @@ struct Consumer{
  int latest(bool discard=false){guard(true);if(l4Source)return latestL4(discard);int best=-1;for(uint32_t i=0;i<kSlots;i++){auto& sl=slots[i];req(!sl.held&&!sl.inFlight,"unexpected held slot");HRESULT r=sl.key->AcquireSync(1,0);if(r==WAIT_TIMEOUT)continue;if(r!=S_OK){abandoned=true;hrFailure(r,"keyed consumer acquire failed");}sl.held=true;checkPowerFence();auto& m=st->slots[i];sl.seq=Load64(&m.seq);sl.epoch=Load64(&m.epoch);sl.qpc=Load64(&m.frameQpc);
    if(sl.epoch!=epoch||sl.seq<=lastSeq||sl.qpc<=0){release(sl);++skipped;continue;}if(best>=0){if(sl.seq<=slots[best].seq){release(sl);++skipped;continue;}release(slots[best]);++skipped;}best=static_cast<int>(i);}
   return best;}
- bool send(const char* p,size_t n,LONG64 auEpoch,LONG64 frameQpc){
+ bool send(const char* p,size_t n,LONG64 auEpoch,LONG64 frameQpc,vrfusion_native::pressure::WriteSample* sample=nullptr){
 #ifdef VRFUSION_H2_SELECTED_ADB
   if(selectedSender){guard(true);req(Load64(&st->epoch)==auEpoch,"H2 source epoch retired");
    if(vrfusion_native::ClassifySourceAge(frameQpc,ticks(),qpf.QuadPart)!=vrfusion_native::FrameAge::Fresh){ageDrops.Note(static_cast<uint64_t>(auEpoch),true);return false;}
    return selectedSender->SendAu(reinterpret_cast<const uint8_t*>(p),n);}
 #endif
-  return sendTcp(p,n,auEpoch,frameQpc,Clock::now,::send);
+  return sendTcp(p,n,auEpoch,frameQpc,Clock::now,::send,::setsockopt,sample);
  }
  template<class Now,class Write,class SetOption=decltype(&::setsockopt)>
- bool sendTcp(const char* p,size_t n,LONG64 auEpoch,LONG64 frameQpc,Now clockNow,Write writeBytes,SetOption setOption=::setsockopt){
+ bool sendTcp(const char* p,size_t n,LONG64 auEpoch,LONG64 frameQpc,Now clockNow,Write writeBytes,SetOption setOption=::setsockopt,
+              vrfusion_native::pressure::WriteSample* sample=nullptr){
   // One absolute budget for the entire AU, not a fresh 500 ms per chunk.
   // A partial AU is never resumed on the same connection after a timeout.
-  const auto sendDeadline=clockNow()+std::chrono::milliseconds(kNativeAuSendBudgetMs);
+  const auto start=clockNow();
+  const auto sendDeadline=start+std::chrono::milliseconds(kNativeAuSendBudgetMs);
+  Clock::duration writing{};
   bool began=false;
   for(;;){
    guard(true);
@@ -521,7 +573,14 @@ struct Consumer{
    if(now>=sendDeadline)throw TransportFailure("TCP send failed/timeout","send",WSAETIMEDOUT);
    // The final write can block too. Only commit a still-current AU after
    // these checks. Bytes already accepted by TCP cannot be retracted.
-   if(!n)return true;
+   if(!n){
+    if(sample){
+     using namespace std::chrono;
+     *sample={duration_cast<microseconds>(start.time_since_epoch()).count(),
+              duration_cast<microseconds>(now.time_since_epoch()).count(),duration_cast<microseconds>(writing).count()};
+    }
+    return true;
+   }
    const DWORD remaining=static_cast<DWORD>(std::chrono::ceil<std::chrono::milliseconds>(sendDeadline-now).count());
    if(remaining!=tcp.sendTimeoutMs){
     if(setOption(tcp.s,SOL_SOCKET,SO_SNDTIMEO,reinterpret_cast<const char*>(&remaining),sizeof(remaining))!=0)
@@ -534,8 +593,11 @@ struct Consumer{
    // Do not start a stale AU after guard or socket-option work consumed its
    // budget. After any byte enters TCP, finish or fail the original transport.
    if(!began&&vrfusion_native::ClassifySourceAge(frameQpc,ticks(),qpf.QuadPart)!=vrfusion_native::FrameAge::Fresh){ageDrops.Note(static_cast<uint64_t>(auEpoch),true);return false;}
+   const auto beforeWrite=sample?clockNow():Clock::time_point{};
+   if(sample&&beforeWrite>=sendDeadline)throw TransportFailure("TCP send failed/timeout","send",WSAETIMEDOUT);
    const int got=writeBytes(tcp.s,p,static_cast<int>(std::min(n,size_t(65536))),0);
    if(got<=0)throw TransportFailure("TCP send failed/timeout",got==0?"closed":"send",got==0?0:WSAGetLastError());
+   if(sample)writing+=clockNow()-beforeWrite;
    began=true;p+=got;n-=static_cast<size_t>(got);
   }
  }
@@ -549,7 +611,78 @@ struct Consumer{
   guard(true);req(Load64(&st->epoch)==sl.epoch,"SDR contrast epoch changed");
   return e;
  }
+ vrfusion_native::StreamProfile pressureProfile() const {
+  req(PressureAllowed(a)&&!scale&&!l4Source&&!converter&&!contrast&&inputFormat==NV_ENC_BUFFER_FORMAT_ABGR,
+      "pressure bitrate mode changed");
+#ifdef VRFUSION_H2_SELECTED_ADB
+  req(!selectedSender,"pressure bitrate requires plain TCP");
+#endif
+  const auto luid=(static_cast<uint64_t>(static_cast<uint32_t>(producerAdapter.high))<<32)|producerAdapter.low;
+  return {a.codec==L"h264"?vrfusion_native::VideoCodecKind::H264:vrfusion_native::VideoCodecKind::Hevc,
+          vrfusion_native::HdrModeKind::Off,EncodeWidth(),EncodeHeight(),a.fps,static_cast<uint32_t>(a.bitrate),
+          luid,gen,static_cast<uint64_t>(epoch)};
+ }
+ void preparePressure(const NV_ENC_INITIALIZE_PARAMS& init){
+  if(!a.pressureBitrate)return;
+  const auto profile=pressureProfile();
+  if(!vrfusion_native::pressure::Supported(api,enc,init.encodeGUID)){
+   std::cout<<"GPU_NATIVE_PRESSURE_V1 status=unsupported bitrate="<<a.bitrate<<"\n"<<std::flush;
+   return;
+  }
+  pressure=std::make_unique<vrfusion_native::pressure::Transition>(init,profile,a.pressureBitrate,enc,producer,pid);
+  std::cout<<"GPU_NATIVE_PRESSURE_V1 status=armed bitrate="<<a.bitrate<<" target="<<pressure->Target()<<"\n"<<std::flush;
+ }
+ void checkPressurePending(LONG64 observedEpoch) const {
+  if(!pressure||!pressure->Pending())return;
+  const auto now=Clock::now();
+  req(observedEpoch>0&&static_cast<uint64_t>(observedEpoch)==pressure->Epoch(),
+      "pressure bitrate pending IDR lost epoch; restart consumer");
+  // Includes the synchronous driver call. We cannot interrupt NVENC, but
+  // neither a late return nor a late TCP completion can confirm a change.
+  req(now>=pressureStarted&&now-pressureStarted<std::chrono::seconds(1),
+      "pressure bitrate IDR deadline exceeded; restart consumer");
+ }
+ void checkPressureOwner(LONG64 auEpoch){
+  guard(true);
+  checkPressurePending(auEpoch);
+  req(claimed&&active&&st&&st->width==kWidth&&st->height==kHeight&&st->format==kFormat&&
+      epoch==auEpoch&&currentEpoch()==auEpoch&&pressure->Target()==a.pressureBitrate&&
+      pressure->Matches(pressureProfile(),enc,producer,pid),
+      "pressure bitrate ownership changed; restart consumer");
+  req(!locked&&!abandoned,"pressure bitrate outstanding bitstream");
+  for(const auto& sl:slots)req(!sl.held&&!sl.inFlight&&!sl.mapped,"pressure bitrate outstanding surface");
+ }
+ // Only a fully validated AU whose last TCP write passed the original
+ // deadline and ownership checks reaches this boundary. No slot is held.
+ void commitSent(LONG64 auEpoch,bool forceIdr,const vrfusion_native::pressure::WriteSample& sample){
+  const auto scene=static_cast<uint64_t>(auEpoch);
+  const auto seq=static_cast<uint64_t>(lastSeq);
+  if(pressure&&pressure->Pending()){
+   checkPressureOwner(auEpoch);
+   pressure->Confirm(scene,seq,forceIdr);
+   epochs.Commit(scene);
+   a.bitrate=static_cast<int>(pressure->Target());
+   pressure.reset();
+   std::cout<<"GPU_NATIVE_PRESSURE_V1 status=local_idr_sent epoch="<<scene<<" bitrate="<<a.bitrate<<"\n"<<std::flush;
+   return;
+  }
+  epochs.Commit(scene);
+  if(!pressure||currentEpoch()!=auEpoch||!pressure->Trigger(scene,seq,sample))return;
+  checkPressureOwner(auEpoch);
+  pressureStarted=Clock::now();
+  pressure->Apply(api.nvEncReconfigureEncoder);
+  checkPressureOwner(auEpoch);
+  epochs.DiscardEncoded(); // every stale or unsent candidate still owes a fresh IDR
+  sceneRate.SetEpoch(scene,GetTickCount64()); // do not mix the two targets in a rate receipt
+  std::cout<<"GPU_NATIVE_PRESSURE_V1 status=pending_idr epoch="<<scene<<" target="<<pressure->Target()<<"\n"<<std::flush;
+ }
  bool encode(SlotIn& sl){
+  return encodeAndSend(sl,[this](const char* data,size_t n,LONG64 e,LONG64 qpc,vrfusion_native::pressure::WriteSample* sample){
+   return send(data,n,e,qpc,sample);
+  });
+ }
+ template<class Deliver>
+ bool encodeAndSend(SlotIn& sl,Deliver deliver){
   guard(true);const LONG64 auEpoch=sl.epoch;
   if(currentEpoch()!=auEpoch){lastSeq=sl.seq;release(sl);++skipped;return false;}
   const auto capture=Clock::now();const auto tickNow=ticks();const auto sourceState=vrfusion_native::ClassifySourceAge(sl.qpc,tickNow,qpf.QuadPart);req(sourceState!=vrfusion_native::FrameAge::Invalid,"invalid source timestamp");const double sourceAge=(tickNow-sl.qpc)*1000.0/qpf.QuadPart;
@@ -620,7 +753,12 @@ struct Consumer{
   check(api.nvEncUnlockBitstream(enc,bitstream),"unlock output");locked=false;check(api.nvEncUnmapInputResource(enc,sl.mapped),"unmap frame");sl.mapped=nullptr;release(sl);lastSeq=sl.seq;
   guard(true);if(stale||currentEpoch()!=auEpoch){epochs.DiscardEncoded();++skipped;return false;}
   if(vrfusion_native::ClassifySourceAge(sl.qpc,ticks(),qpf.QuadPart)!=vrfusion_native::FrameAge::Fresh){ageDrops.Note(static_cast<uint64_t>(auEpoch),true);epochs.DiscardEncoded();++skipped;return false;}
-  if(!send(packet.data(),packet.size(),auEpoch,sl.qpc)){epochs.DiscardEncoded();++skipped;return false;}
+  if(pressure&&pressure->Pending()){
+   checkPressureOwner(auEpoch);
+   req(forceIdr,"pressure bitrate requires IDR before send");
+  }
+  vrfusion_native::pressure::WriteSample sample{};
+  if(!deliver(packet.data(),packet.size(),auEpoch,sl.qpc,pressure&&pressure->Observing()?&sample:nullptr)){epochs.DiscardEncoded();++skipped;return false;}
   if(currentEpoch()==auEpoch)sceneRate.Completed(static_cast<uint64_t>(auEpoch),packet.size());
 #ifdef VRFUSION_TEST_RECONFIGURE
   if(testPending){req(forceIdr&&auEpoch==testEpoch&&Load64(&st->epoch)==testEpoch,"test reconfigure first AU not current IDR");testPending=false;
@@ -633,7 +771,9 @@ struct Consumer{
     contrastReported=true;std::cout<<"GPU_NATIVE_SDR_CONTRAST_ACTIVE percent="<<a.contrastPercent<<"\n"<<std::flush;
   }
   if(a.centerQp&&!centerQpReported&&!(auEpoch&1)){centerQpReported=true;std::cout<<"GPU_NATIVE_CENTER_QP_ACTIVE\n"<<std::flush;}
-  epochs.Commit(static_cast<uint64_t>(auEpoch));const vrfusion_telemetry::FrameKey key{gen,static_cast<uint64_t>(auEpoch),static_cast<uint64_t>(sl.seq)};const vrfusion_telemetry::FrameTimings timings{qpf.QuadPart,sl.qpc,tickNow,encodeDoneQpc,ticks()};frameTelemetry.Observe(key,timings);sceneStages.Observe(key,timings);bytes+=packet.size();++sent;lag.push(ms(Clock::now()-capture));age.push(sourceAge+ms(Clock::now()-capture));return true;
+  const vrfusion_telemetry::FrameKey key{gen,static_cast<uint64_t>(auEpoch),static_cast<uint64_t>(sl.seq)};const vrfusion_telemetry::FrameTimings timings{qpf.QuadPart,sl.qpc,tickNow,encodeDoneQpc,ticks()};frameTelemetry.Observe(key,timings);sceneStages.Observe(key,timings);bytes+=packet.size();++sent;lag.push(ms(Clock::now()-capture));age.push(sourceAge+ms(Clock::now()-capture));
+  commitSent(auEpoch,forceIdr,sample);
+  return true;
  }
  static const char* VramPressureName(vrfusion_native::VramPressure p) noexcept {
   switch(p){
@@ -678,7 +818,9 @@ struct Consumer{
   testCfg=candidate;testInit.encodeConfig=&testCfg;a.bitrate=a.testBitrate;testIssued=true;testPending=true;testBefore=sent;epochs.DiscardEncoded();
  }
 #endif
- void runCore(){if(cancelled())throw Stop();if(a.l4Producer.pid)req(L4Allowed(a),"L4 incompatible explicit session");attach();guard(false);
+ void runCore(){if(cancelled())throw Stop();
+  if(a.pressureBitrate)req(PressureAllowed(a),"pressure bitrate incompatible explicit session");
+  if(a.l4Producer.pid)req(L4Allowed(a),"L4 incompatible explicit session");attach();guard(false);
 #ifdef VRFUSION_H2_SELECTED_ADB
   prepareSelectedPreview();
   configureSelectedH2();
@@ -696,6 +838,7 @@ struct Consumer{
 #endif
   auto next=Clock::now();auto lastFresh=next;auto reportAt=next;const auto interval=std::chrono::nanoseconds(static_cast<int64_t>(std::llround(1e9/a.fps)));uint64_t sceneWindow=0;
   try{while(true){guard(true);auto now=Clock::now();const LONG64 e=currentEpoch();req(e>0,"invalid epoch");if(e!=epoch){epoch=e;sceneStages.SetEpoch(static_cast<uint64_t>(e));ageDrops.SetEpoch(static_cast<uint64_t>(e));sceneRate.SetEpoch(static_cast<uint64_t>(e),GetTickCount64());lastFresh=next=now;sceneWindow=0;reportAt=now;std::cout<<"GPU_NATIVE_EPOCH epoch="<<epoch<<" black="<<(epoch&1)<<"\n"<<std::flush;}
+    checkPressurePending(epoch);
     // Odd epochs contain GPU black from the producer at 10 fps; do not artificially sleep before clearing the screen.
     if((epoch&1)==0&&a.fps<120.0&&now<next){
       // A low-rate reader must still return ready slots so the 120-Hz producer
@@ -724,10 +867,15 @@ struct Consumer{
       if(rate&&rateSeq!=UINT64_MAX&&currentEpoch()==epoch){std::cout<<"GPU_NATIVE_RATE_V1 "<<std::hex<<gen<<std::dec<<" "<<epoch<<" "<<++rateSeq<<" "<<rateTick<<" "<<rate->durationMs<<" "<<rate->count<<" "<<rate->bytes<<" END_RATE\n"<<std::flush;}
      }
      if(!(epoch&1)&&currentEpoch()==epoch&&ageDrops.epoch==static_cast<uint64_t>(epoch)){std::cout<<"GPU_NATIVE_AGE_DROPS_V1 "<<std::hex<<gen<<std::dec<<" "<<epoch<<" "<<++ageDropSeq<<" "<<GetTickCount64()<<" "<<ageDrops.beforeEncode<<" "<<ageDrops.beforeSend<<" END_DROPS\n"<<std::flush;}const auto stage=sceneStages.Drain();if(stage.count&&!(epoch&1)&&stage.epoch==static_cast<uint64_t>(epoch)&&currentEpoch()==epoch){std::cout<<"GPU_NATIVE_STAGE_V1 "<<std::hex<<stage.generation<<std::dec<<" "<<stage.epoch<<" "<<stage.seq<<" "<<stage.count<<" "<<GetTickCount64()<<" "<<stage.src<<" "<<stage.enc<<" "<<stage.snd<<" "<<stage.total<<"\n"<<std::flush;}reportAt=reportNow;sceneWindow=0;}
-   }}catch(const Stop&){ }
+   }}catch(const Stop&){
+    if(pressure&&pressure->Pending())std::cout<<"GPU_NATIVE_PRESSURE_V1 status=stopped_before_confirmation\n"<<std::flush;
+   }
   const double elapsed=std::chrono::duration<double>(Clock::now()-started).count();
+  writeResult(std::cout,elapsed);
+ }
+ void writeResult(std::ostream& out,double elapsed) const {
   const double fps=elapsed>0.0?sent/elapsed:0.0;
-  std::cout<<std::fixed<<std::setprecision(3)<<"GPU_NATIVE_RESULT frames="<<sent<<" fps="<<fps<<" skipped="<<skipped<<" bytes="<<bytes<<" encode_send_avg_ms="<<lag.mean()<<" p95="<<lag.p95()<<" publication_to_send_avg_ms="<<age.mean()<<" p95="<<age.p95()<<" dovi_normalized="<<doviNormalized<<" src_p95_us="<<frameTelemetry.SourceAge().p95Us<<" enc_p95_us="<<frameTelemetry.Encode().p95Us<<" snd_p95_us="<<frameTelemetry.Send().p95Us<<" tot_p95_us="<<frameTelemetry.TotalPc().p95Us<<" corr_rej="<<frameTelemetry.Rejected()<<"\n"<<std::flush;
+  out<<std::fixed<<std::setprecision(3)<<"GPU_NATIVE_RESULT frames="<<sent<<" fps="<<fps<<" skipped="<<skipped<<" bytes="<<bytes<<" encode_send_avg_ms="<<lag.mean()<<" p95="<<lag.p95()<<" publication_to_send_avg_ms="<<age.mean()<<" p95="<<age.p95()<<" dovi_normalized="<<doviNormalized<<" src_p95_us="<<frameTelemetry.SourceAge().p95Us<<" enc_p95_us="<<frameTelemetry.Encode().p95Us<<" snd_p95_us="<<frameTelemetry.Send().p95Us<<" tot_p95_us="<<frameTelemetry.TotalPc().p95Us<<" corr_rej="<<frameTelemetry.Rejected()<<"\n"<<std::flush;
  }
  void run(){
   try{runCore();}

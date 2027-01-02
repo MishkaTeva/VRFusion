@@ -619,7 +619,7 @@ final class AudioDuplex implements AutoCloseable {
                         AudioCapture.Ownership ownership=ownershipAttempt.attempt(CAPTURE_OWNED,
                                 () -> captureAllowed(intent),
                                 () -> service.checkSelfPermission(Manifest.permission.RECORD_AUDIO)==PackageManager.PERMISSION_GRANTED,
-                                CAPTURE::uncertain,SystemClock.elapsedRealtime());
+                                CAPTURE::uncertain,SystemClock::elapsedRealtime);
                         if(ownership==AudioCapture.Ownership.REVOKED)continue;
                         if(ownership==AudioCapture.Ownership.BUSY){
                             statusMic(0);

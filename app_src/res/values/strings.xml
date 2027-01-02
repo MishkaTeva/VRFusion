@@ -413,4 +413,10 @@
     <string name="playback_route_usb">USB audio</string>
     <string name="playback_route_hdmi">HDMI</string>
     <string name="playback_route_other">other output</string>
+    <string name="ui_language_title">Interface language</string>
+    <string name="ui_language_system">Phone language</string>
+    <string name="ui_language_english">English</string>
+    <string name="ui_language_russian">Русский</string>
+    <string name="ui_language_selected">Saved for next opening: %1$s</string>
+    <string name="ui_language_hint">Change while idle. Reopen the app to apply. The connected Control Center may override the saved language as before.</string>
 </resources>

@@ -1,8 +1,8 @@
 #include "../../driver_vrfusion/src/lens_calibration_preview.h"
 
 #include <cstring>
+#include "manual_input.h"
 #include <array>
-#include <charconv>
 #include <iomanip>
 #include <iostream>
 #include <limits>
@@ -86,48 +86,13 @@ int RunSynthetic() {
 // path. Local scope is a constant opaque run identity, never a phone or mount
 // identity, and does not establish physical measurement provenance.
 constexpr std::size_t MaxTotal=67000,MaxLine=512,MaxToken=48;
-enum class Read { Line,End,Invalid };
+namespace parse=vrfusion_diag::manual_input;
+using Read=parse::Read;
 Read ReadLine(std::string& line,std::size_t& total){
-    line.clear();
-    for(;;){
-        const int c=std::cin.get();
-        if(c==std::char_traits<char>::eof())return std::cin.eof()&&!std::cin.bad()&&line.empty()?Read::End:Read::Invalid;
-        if(++total>MaxTotal)return Read::Invalid;
-        if(c=='\n'){
-            if(!line.empty()&&line.back()=='\r')line.pop_back();
-            return line.empty()?Read::Invalid:Read::Line;
-        }
-        if(line.size()>=MaxLine+1||(!line.empty()&&line.back()=='\r')||(c!='\r'&&(c<32||c>126)))return Read::Invalid;
-        if(c!='\r'&&line.size()>=MaxLine)return Read::Invalid;
-        line.push_back(static_cast<char>(c));
-    }
+    return parse::read_line(std::cin,line,total,MaxLine,MaxTotal,false);
 }
 template<std::size_t N> bool Fields(std::string_view text,std::array<std::string_view,N>& out){
-    for(std::size_t i=0;i<N;++i){
-        const auto sep=text.find(' ');
-        if((i+1==N)!=(sep==std::string_view::npos))return false;
-        out[i]=text.substr(0,sep);if(out[i].empty()||out[i].size()>MaxToken)return false;
-        if(sep!=std::string_view::npos)text.remove_prefix(sep+1);
-    }
-    return true;
-}
-bool FiniteDecimal(std::string_view s,double& out){
-    if(s.empty())return false;
-    std::size_t i=0,digits=0;bool nonzero=false;
-    if(s[i]=='+'||s[i]=='-')++i;
-    auto digitsAt=[&](){while(i<s.size()&&s[i]>='0'&&s[i]<='9'){nonzero|=s[i]!='0';++digits;++i;}};
-    digitsAt();
-    if(i<s.size()&&s[i]=='.'){++i;digitsAt();}
-    if(!digits)return false;
-    if(i<s.size()&&(s[i]=='e'||s[i]=='E')){
-        ++i;if(i<s.size()&&(s[i]=='+'||s[i]=='-'))++i;
-        const auto start=i;while(i<s.size()&&s[i]>='0'&&s[i]<='9')++i;
-        if(i==start)return false;
-    }
-    if(i!=s.size())return false;
-    if(s.front()=='+')s.remove_prefix(1);
-    auto r=std::from_chars(s.data(),s.data()+s.size(),out,std::chars_format::general);
-    return r.ec==std::errc{}&&r.ptr==s.data()+s.size()&&std::isfinite(out)&&(!nonzero||out!=0.0);
+    return parse::split_exact(text,out,MaxToken);
 }
 void ManualReport(const char* status,const char* reason,const FitResult* result=nullptr,std::size_t count=0){
     std::cout.imbue(std::locale::classic());
@@ -150,12 +115,12 @@ int RunManual(){
     Eye eye;Channel channel;double domainMax=0;
     if(scopeLine[1]=="left")eye=Eye::Left;else if(scopeLine[1]=="right")eye=Eye::Right;else return invalid();
     if(scopeLine[2]=="red")channel=Channel::Red;else if(scopeLine[2]=="green")channel=Channel::Green;else if(scopeLine[2]=="blue")channel=Channel::Blue;else return invalid();
-    if(!FiniteDecimal(scopeLine[3],domainMax))return invalid();
+    if(!parse::finite_decimal(scopeLine[3],domainMax))return invalid();
     std::vector<Correspondence> rows;rows.reserve(kMaxPoints);
     for(;;){
         const auto state=ReadLine(line,total);if(state==Read::End)break;
         std::array<std::string_view,3> f{};Correspondence point{};
-        if(state!=Read::Line||rows.size()>=kMaxPoints||!Fields(line,f)||f[0]!="POINT"||!FiniteDecimal(f[1],point.undistortedR)||!FiniteDecimal(f[2],point.distortedR))return invalid();
+        if(state!=Read::Line||rows.size()>=kMaxPoints||!Fields(line,f)||f[0]!="POINT"||!parse::finite_decimal(f[1],point.undistortedR)||!parse::finite_decimal(f[2],point.distortedR))return invalid();
         rows.push_back(point);
     }
     Scope local{};local.expectedGeneration=local.sampleGeneration=local.expectedEpoch=local.sampleEpoch=1;

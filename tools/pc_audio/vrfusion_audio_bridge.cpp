@@ -13,7 +13,6 @@
 #include <algorithm>
 #include <chrono>
 #include <cwctype>
-#include <deque>
 #include <iostream>
 #include <limits>
 #include <memory>
@@ -141,12 +140,12 @@ public:
                 if(frames>sample_rate)throw std::runtime_error("unexpectedly large WASAPI packet");
                 for(UINT32 at=0;at<frames;){
                     const UINT32 take=std::min<UINT32>(frames-at,max_frames);
-                    Bytes out(size_t(take)*4,0);
-                    if(!(flags&AUDCLNT_BUFFERFLAGS_SILENT)){
+                    if(flags&AUDCLNT_BUFFERFLAGS_SILENT)q.push_silence(take,queued);
+                    else{
                         if(!data)throw std::runtime_error("null WASAPI capture buffer");
-                        std::memcpy(out.data(),data+size_t(at)*4,out.size());
+                        q.push_stereo(data+size_t(at)*stereo_frame_bytes,take,queued);
                     }
-                    q.push(std::move(out),queued);at+=take;
+                    at+=take;
                 }
             }catch(...){capture_->ReleaseBuffer(frames);throw;}
             require(capture_->ReleaseBuffer(frames),"WASAPI capture release");
@@ -391,12 +390,6 @@ void handshake(Socket& s,const std::string& token,const Lifetime& life){
     }
     if(!life.stopped()&&reply!="VRA1 OK\n")throw std::runtime_error("phone rejected audio tracking lease or audio protocol");
 }
-Bytes stereo(const Header& h,const uint8_t* p){
-    Bytes b(size_t(h.frames)*4);
-    if(h.channels==2)std::memcpy(b.data(),p,b.size());
-    else for(size_t i=0;i<h.frames;++i){b[4*i]=p[2*i];b[4*i+1]=p[2*i+1];b[4*i+2]=p[2*i];b[4*i+3]=p[2*i+1];}
-    return b;
-}
 int bridge(const Args& a,std::string token,const Lifetime& life){
     TokenScrubber token_guard(token);
     if(life.stopped())return 0;
@@ -409,7 +402,7 @@ int bridge(const Args& a,std::string token,const Lifetime& life){
     if(!a.mic_render.empty())render=std::make_unique<Render>(a.mic_render,a.render_clock);
     const uint32_t desired=(!a.playback.empty()||a.synth_playback?1u:0u)|(a.mic?2u:0u);
     std::cout<<"VRAUDIO_CONNECTED desired_playback="<<(desired&1u?1:0)<<" desired_mic="<<(desired&2u?1:0)<<" mic_route="<<(render?"explicit-render":"none")<<std::endl;
-    Queue tx,rx;Decoder decoder;Sequence txseq,rxseq;Bytes sending;size_t sent=0;uint16_t sending_frames=0;
+    Queue tx,rx;Decoder decoder;Sequence txseq,rxseq;WirePacket sending;size_t sent=0;uint16_t sending_frames=0;
     uint64_t tx_frames=0,rx_frames=0;uint32_t actual=0;unsigned mic_channels=0;
     auto now=Clock::now(),last_status=now,last_control=now-Ms(1000),last_report=now,last_clock_report=now,sending_since=now,next_synth=now;
     auto last_render_sample=now,last_render_report=now;
@@ -460,8 +453,8 @@ int bridge(const Args& a,std::string token,const Lifetime& life){
         }
         if(capture)capture->pump(tx);
         if(a.synth_playback&&now>=next_synth){
-            Bytes b(max_payload);for(size_t i=0;i<b.size();++i)b[i]=static_cast<uint8_t>((i+tx_frames)%251);
-            tx.push(std::move(b),now);next_synth=now+Ms(10);
+            std::array<uint8_t,max_payload> b{};for(size_t i=0;i<b.size();++i)b[i]=static_cast<uint8_t>((i+tx_frames)%251);
+            tx.push_stereo(b.data(),max_frames,now);next_synth=now+Ms(10);
         }
         for(unsigned i=0;i<8;++i){
             std::array<uint8_t,8192> input{};int n=recv(s.value,reinterpret_cast<char*>(input.data()),static_cast<int>(input.size()),0);
@@ -477,7 +470,10 @@ int bridge(const Args& a,std::string token,const Lifetime& life){
                 }else if(h.kind==Kind::Mic){
                     if(!(desired&2u))throw std::runtime_error("unrequested phone microphone frame");
                     rxseq.accept(h.seq);rx_frames+=h.frames;
-                    if(render&&(actual&2u))rx.push(stereo(h,p),received);
+                    if(render&&(actual&2u)){
+                        if(h.channels==2)rx.push_stereo(p,h.frames,received);
+                        else rx.push_mono(p,h.frames,received);
+                    }
                 }else throw std::runtime_error("invalid phone audio frame direction");
             });
         }
@@ -498,7 +494,7 @@ int bridge(const Args& a,std::string token,const Lifetime& life){
         now=*wire_now;
         if(sending.empty()){
             if(now-last_control>=Ms(800)){
-                sending=packet({Kind::Desired,0,0,desired});sending_frames=0;last_control=now;
+                sending.assign({Kind::Desired,0,0,desired});sending_frames=0;last_control=now;
                 sent=0;sending_since=now;
             }else if(!tx.empty()){
                 // Only a positive first write commits a PLAYBACK sequence.

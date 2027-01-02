@@ -963,8 +963,12 @@ function Invoke-SessionAdb([string]$Executable, [string[]]$Arguments, [int]$Time
     $client = [Diagnostics.Process]::Start($psi)
     $stdout=$null; $stderr=$null
     try {
-        $stdout = $client.StandardOutput.ReadToEndAsync()
-        $stderr = $client.StandardError.ReadToEndAsync()
+        # Drain both pipes asynchronously with fixed retention limits. Even a
+        # helper printing continuously cannot accumulate an arbitrary string.
+        # Exit-code-only transactions discard stdout but must keep draining:
+        # a pipe full of diagnostics must not hide a forward creation ACK.
+        $stdout = [VrfusionBoundedReader]::Read($client.StandardOutput, $(if ($ExitCodeOnly) { 0 } else { 65536 }))
+        $stderr = [VrfusionBoundedReader]::Read($client.StandardError, 4096)
         while ($true) {
             # A bounded forward create must first collect its ACK so cleanup
             # knows exactly which mapping belongs to this session. No lease
@@ -981,8 +985,23 @@ function Invoke-SessionAdb([string]$Executable, [string[]]$Arguments, [int]$Time
             if ($client.HasExited -and ($ExitCodeOnly -or ($stdout.IsCompleted -and $stderr.IsCompleted))) {
                 # Once the ADB client exits, forward ownership comes from its
                 # exit code; a daemon holding a pipe cannot hide that ACK.
-                $lines = if (!$ExitCodeOnly) { @($stdout.GetAwaiter().GetResult() -split '\r?\n') }
-                $errText = if ($stderr.IsCompleted) { $stderr.GetAwaiter().GetResult().Trim() } else { '' }
+                $lines = $null
+                if (!$ExitCodeOnly) {
+                    $outcome = $stdout.GetAwaiter().GetResult()
+                    if ($outcome.Overflow) {
+                        # A partial roster/capability receipt is never usable.
+                        if (!$Quiet) { Write-Warning 'ADB/helper output exceeded the 65536-character limit.' }
+                        return [pscustomobject]@{ Code = 125; Lines = @(); Error = ''; Cancelled = $false }
+                    }
+                    $lines = @($outcome.Text -split '\r?\n')
+                }
+                $errText = ''
+                # Diagnostics are optional for exit-code-only forward ACKs;
+                # a faulted pipe or oversized stderr must not replace the ACK.
+                if (!$ExitCodeOnly -or ($stderr.IsCompleted -and !$stderr.IsFaulted -and !$stderr.IsCanceled)) {
+                    $diagnostics = $stderr.GetAwaiter().GetResult()
+                    if (!$diagnostics.Overflow) { $errText = $diagnostics.Text.Trim() }
+                }
                 if ($client.ExitCode -ne 0 -and $errText -and !$Quiet) {
                     $summary = $errText -replace '\s+', ' '
                     if ($summary.Length -gt 240) { $summary = $summary.Substring(0, 240) + '...' }
@@ -1837,12 +1856,41 @@ function Initialize-RefreshProbeObserver {
         Add-Type -TypeDefinition @'
 using System;
 using System.Threading.Tasks;
+using System.IO;
 using System.IO.Pipes;
+using System.Text;
 using System.Runtime.InteropServices;
 using System.Security.Principal;
 using System.ComponentModel;
 using Microsoft.Win32.SafeHandles;
 public static class VrfusionTaskObserver { public static void Observe(Task task) { task.ContinueWith(t => { var ignored = t.Exception; }, TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously); } }
+public sealed class VrfusionBoundedText {
+    public readonly string Text;
+    public readonly bool Overflow;
+    internal VrfusionBoundedText(string text, bool overflow) { Text=text; Overflow=overflow; }
+}
+public static class VrfusionBoundedReader {
+    public static Task<VrfusionBoundedText> Read(StreamReader reader, int limit) {
+        if (reader == null || limit < 0 || limit > 65536) throw new ArgumentOutOfRangeException();
+        // Start on a worker even for a stream whose reads complete immediately:
+        // no sustained synchronous pipe drain on the launcher lease thread.
+        return Task.Run(() => Drain(reader, limit));
+    }
+    static async Task<VrfusionBoundedText> Drain(StreamReader reader, int limit) {
+        var retained = new StringBuilder(Math.Min(limit, 4096));
+        var buffer = new char[4096];
+        bool overflow = false;
+        int count;
+        while ((count = await reader.ReadAsync(buffer, 0, buffer.Length).ConfigureAwait(false)) != 0) {
+            int take = Math.Min(count, limit-retained.Length);
+            if (take != 0) retained.Append(buffer, 0, take);
+            if (take != count) overflow = true;
+            // Continue draining after overflow; transactional helpers still
+            // need to deliver their process exit status without filling a pipe.
+        }
+        return new VrfusionBoundedText(retained.ToString(), overflow);
+    }
+}
 public static class VrfusionAudioLeasePipe {
     [StructLayout(LayoutKind.Sequential)] struct SecurityAttributes { public int Length; public IntPtr Descriptor; public int Inherit; }
     [DllImport("advapi32.dll", CharSet=CharSet.Unicode, SetLastError=true)] static extern bool ConvertStringSecurityDescriptorToSecurityDescriptor(string s, uint rev, out IntPtr descriptor, IntPtr size);

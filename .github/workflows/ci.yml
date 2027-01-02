@@ -229,6 +229,12 @@ jobs:
         "%RUNNER_TEMP%\test_kinect_frame_budget.exe" || exit /b 1
         cl /nologo /W4 /WX /O2 /utf-8 /EHsc /std:c++17 /I"tools\native_nvenc" /Fo"%RUNNER_TEMP%\test_consumer_recovery.obj" /Fe"%RUNNER_TEMP%\test_consumer_recovery.exe" "tools\native_nvenc\test_consumer_recovery.cpp" || exit /b 1
         "%RUNNER_TEMP%\test_consumer_recovery.exe" || exit /b 1
+        cl /nologo /std:c++17 /EHsc /utf-8 /W4 /WX /O2 /MT /UNDEBUG /Idriver_vrfusion/src /Itools/native_nvenc/third_party /Fo:"%RUNNER_TEMP%\test_consumer_stats.obj" /Fe:"%RUNNER_TEMP%\test_consumer_stats.exe" tools\native_nvenc\test_consumer_stats.cpp /link /WX d3d11.lib dxgi.lib ws2_32.lib || exit /b 1
+        "%RUNNER_TEMP%\test_consumer_stats.exe" || exit /b 1
+        cl /nologo /std:c++17 /EHsc /utf-8 /O2 /W4 /WX /UNDEBUG /Fo:"%RUNNER_TEMP%\pressure.obj" /Fe:"%RUNNER_TEMP%\pressure.exe" tools\native_nvenc\test_pressure_bitrate.cpp || exit /b 1
+        "%RUNNER_TEMP%\pressure.exe" || exit /b 1
+        cl /nologo /std:c++17 /EHsc /utf-8 /O2 /W4 /WX /UNDEBUG /Idriver_vrfusion/src /Itools/native_nvenc/third_party /Fo:"%RUNNER_TEMP%\pressure-native.obj" /Fe:"%RUNNER_TEMP%\pressure-native.exe" tools\native_nvenc\test_pressure_bitrate_native.cpp /link /WX d3d11.lib dxgi.lib ws2_32.lib || exit /b 1
+        "%RUNNER_TEMP%\pressure-native.exe" || exit /b 1
         cl /nologo /W4 /WX /O2 /utf-8 /EHsc /std:c++17 /I"driver_vrfusion\src" /Fo"%RUNNER_TEMP%\test_system_menu_chord.obj" /Fe"%RUNNER_TEMP%\test_system_menu_chord.exe" "tests\test_system_menu_chord.cpp" || exit /b 1
         "%RUNNER_TEMP%\test_system_menu_chord.exe" || exit /b 1
         cl /nologo /W4 /WX /O2 /utf-8 /EHsc /std:c++17 /I"driver_vrfusion\src" /Fo"%RUNNER_TEMP%\test_seated_accessibility.obj" /Fe"%RUNNER_TEMP%\test_seated_accessibility.exe" "tests\test_seated_accessibility.cpp" || exit /b 1
@@ -251,6 +257,8 @@ jobs:
         "%RUNNER_TEMP%\test_floor_gravity_check.exe" || exit /b 1
         cl /nologo /W4 /WX /O2 /utf-8 /EHsc /std:c++17 /I"driver_vrfusion\src" /Fo"%RUNNER_TEMP%\test_fbt_twist_axis.obj" /Fe"%RUNNER_TEMP%\test_fbt_twist_axis.exe" "tests\test_fbt_twist_axis.cpp" || exit /b 1
         "%RUNNER_TEMP%\test_fbt_twist_axis.exe" || exit /b 1
+        cl /nologo /W4 /WX /O2 /utf-8 /EHsc /std:c++17 /I"driver_vrfusion\src" /Fo"%RUNNER_TEMP%\fbt-leg-kinematics.obj" /Fe"%RUNNER_TEMP%\fbt-leg-kinematics.exe" tests\test_fbt_leg_kinematics.cpp || exit /b 1
+        "%RUNNER_TEMP%\fbt-leg-kinematics.exe" || exit /b 1
         python -B tests/test_neck_offset_cli.py || exit /b 1
 
     - name: Test explicit-input floor diagnostics without hardware
@@ -295,6 +303,8 @@ jobs:
         rem Compile only the optional authenticated NVENC path; never start it in CI.
         cl /nologo /std:c++17 /EHsc /utf-8 /W4 /WX /O2 /MT /DVRFUSION_H2_SELECTED_ADB /Idriver_vrfusion/src /Itools/native_nvenc/third_party /Fo:"%RUNNER_TEMP%\h2-consumer-candidate.obj" /Fe:"%RUNNER_TEMP%\h2-consumer-candidate.exe" tools\native_nvenc\consumer.cpp /link /WX "%RUNNER_TEMP%\h2-tls-rust\release\vrfusion_h2_tls.lib" d3d11.lib dxgi.lib ws2_32.lib bcrypt.lib advapi32.lib kernel32.lib ntdll.lib userenv.lib dbghelp.lib synchronization.lib iphlpapi.lib || exit /b 1
         python -B tools/h2_tls/generate_notices.py --check --allow-fetch || exit /b 1
+        cl /nologo /std:c++17 /EHsc /utf-8 /O2 /W4 /WX /MT /UNDEBUG /DVRFUSION_H2_SELECTED_ADB /Idriver_vrfusion/src /Itools/native_nvenc/third_party /Fo:"%RUNNER_TEMP%\pressure-native-h2.obj" /Fe:"%RUNNER_TEMP%\pressure-native-h2.exe" tools\native_nvenc\test_pressure_bitrate_native.cpp /link /WX "%RUNNER_TEMP%\h2-tls-rust\release\vrfusion_h2_tls.lib" d3d11.lib dxgi.lib ws2_32.lib bcrypt.lib advapi32.lib kernel32.lib ntdll.lib userenv.lib dbghelp.lib synchronization.lib iphlpapi.lib || exit /b 1
+        "%RUNNER_TEMP%\pressure-native-h2.exe" || exit /b 1
         python -B tests/test_h2_native_wiring.py --candidate "%RUNNER_TEMP%\h2-consumer-candidate.exe" || exit /b 1
         python -B tests/test_sdr_contrast_wiring.py --candidate "%RUNNER_TEMP%\h2-consumer-candidate.exe" || exit /b 1
         python -B tests/test_center_qp_wiring.py --candidate "%RUNNER_TEMP%\h2-consumer-candidate.exe" || exit /b 1
@@ -391,6 +401,8 @@ jobs:
         g++ -std=c++17 -Wall -Wextra -Werror -pedantic tools/native_nvenc/test_sdr_contrast_session.cpp -o "$RUNNER_TEMP/vrfusion-sdr-contrast-session-test"
         "$RUNNER_TEMP/vrfusion-sdr-contrast-session-test"
         "$RUNNER_TEMP/vrfusion-native-stream-policy-test"
+        g++ -std=c++17 -Wall -Wextra -Werror -pedantic tools/native_nvenc/test_pressure_bitrate.cpp -o "$RUNNER_TEMP/pressure"
+        "$RUNNER_TEMP/pressure"
         g++ -std=c++17 -Wall -Wextra -Werror -pedantic tools/native_nvenc/test_h264_qp_preview.cpp -o "$RUNNER_TEMP/vrfusion-h264-qp-preview-test"
         "$RUNNER_TEMP/vrfusion-h264-qp-preview-test"
         g++ -std=c++17 -Wall -Wextra -Werror -pedantic tools/native_nvenc/test_hdr10plus_metadata.cpp -o "$RUNNER_TEMP/vrfusion-hdr10plus-metadata-test"
@@ -516,6 +528,8 @@ jobs:
         "$RUNNER_TEMP/test_floor_gravity_check"
         g++ -std=c++17 -Wall -Wextra -Werror -pedantic -O2 -Idriver_vrfusion/src tests/test_fbt_twist_axis.cpp -o "$RUNNER_TEMP/test_fbt_twist_axis"
         "$RUNNER_TEMP/test_fbt_twist_axis"
+        g++ -std=c++17 -Wall -Wextra -Werror -pedantic -O2 -Idriver_vrfusion/src tests/test_fbt_leg_kinematics.cpp -o "$RUNNER_TEMP/fbt-leg-kinematics"
+        "$RUNNER_TEMP/fbt-leg-kinematics"
         python -B tests/test_neck_offset_cli.py
 
     - name: Test explicit-input floor diagnostics without hardware
@@ -657,6 +671,7 @@ jobs:
           app_src/com/vrfusion/tracker/NumericIp.java \
           app_src/com/vrfusion/tracker/TrackingDestination.java \
           app_src/com/vrfusion/tracker/TrackingAddressDraft.java \
+          app_src/com/vrfusion/tracker/UiLanguageChoice.java \
           app_src/com/vrfusion/tracker/TrackingStartStatus.java \
           app_src/com/vrfusion/tracker/LocalHandoffStatus.java \
           app_src/com/vrfusion/tracker/UpdateChecker.java \
@@ -721,6 +736,7 @@ jobs:
         java -cp "$classes" com.vrfusion.tracker.NumericIpTest
         java -cp "$classes" com.vrfusion.tracker.TrackingDestinationTest
         java -cp "$classes" com.vrfusion.tracker.TrackingAddressDraftTest
+        java -cp "$classes" com.vrfusion.tracker.UiLanguageChoiceTest
         java -cp "$classes" com.vrfusion.tracker.TrackingStartStatusTest
         java -cp "$classes" com.vrfusion.tracker.LocalHandoffStatusTest
         java -cp "$classes" com.vrfusion.tracker.RollInversionTest

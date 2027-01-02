@@ -22,18 +22,35 @@ fn decode(b:&[u8;48],token:[u8;16],seq:u64)->Option<Option<Pointer>>{
 }
 // The beginning of the request is a conservative PC-local observation fence.
 // A reply crossing a menu-open boundary cannot be made fresh by a slow read.
-#[derive(Clone,Copy)] struct Receipt{at:Instant,pointer:Option<Pointer>,continuity:u64}
+#[derive(Clone,Copy)] struct Receipt{at:Instant,pointer:Option<Pointer>,continuity:u64,contact:u64}
 // The worker, not the renderer, sees all completed exchanges. Carry a
 // generation across publication so a skipped stale interval cannot look
 // continuous merely because the newest receipt is fresh.
-#[derive(Default)] struct Continuity{previous:Option<Instant>,generation:u64}
+#[derive(Default)] struct Continuity{
+    // Previous request start and mailbox-ordered publication times.
+    previous:Option<(Instant,Instant)>,generation:u64,previous_active:Option<bool>,contact:u64,
+}
 impl Continuity{
-    fn publish(&mut self,at:Instant,pointer:Option<Pointer>)->Option<Receipt>{
-        if let Some(previous)=self.previous{
-            if at.checked_duration_since(previous)?>=FRESH{self.generation=self.generation.checked_add(1)?;}
+    fn publish(&mut self,at:Instant,published:Instant,pointer:Option<Pointer>)->Option<Receipt>{
+        // Request-start age remains the authority, never the publication
+        // timestamp. A replacement that is already stale cannot be issued.
+        if published.checked_duration_since(at)?>=FRESH{return None;}
+        if let Some((previous_start,previous_published))=self.previous{
+            // Sequential exchange starts only after the previous publish.
+            at.checked_duration_since(previous_published)?;
+            // The old receipt had expired before the replacement became
+            // available, even if the request-start interval was <100 ms.
+            // Any skipped gap must demand a fresh in-window neutral.
+            if published.checked_duration_since(previous_start)?>=FRESH{self.generation=self.generation.checked_add(1)?;}
         }else{self.generation=1;}
-        self.previous=Some(at);
-        Some(Receipt{at,pointer,continuity:self.generation})
+        let active=pointer.is_some();
+        // A release/retouch can occur while OpenVR is blocking, and the
+        // mailbox may skip both intermediate coordinates. Keep a contact
+        // generation separate from continuity: ordinary movement is not a
+        // new touch and neutral still establishes Window authority.
+        if self.previous_active!=Some(active){self.contact=self.contact.checked_add(1)?;}
+        self.previous_active=Some(active);self.previous=Some((at,published));
+        Some(Receipt{at,pointer,continuity:self.generation,contact:self.contact})
     }
 }
 #[derive(Default)] pub struct Window{
@@ -52,15 +69,15 @@ impl Window{
         }
         self.last_render=Some(now);
         let opened=*self.opened.get_or_insert(now);
-        let Some(r)=receipt.filter(|r|r.continuity!=0&&r.at>opened&&now.checked_duration_since(r.at).is_some_and(|age|age<FRESH))else{
+        let Some(r)=receipt.filter(|r|r.continuity!=0&&r.contact!=0&&r.at>opened&&now.checked_duration_since(r.at).is_some_and(|age|age<FRESH))else{
             // Fence the transition once, not every stale render. Repeated
             // old samples must not keep pushing the opening time forward.
             if self.last_receipt.is_some(){self.revoke(now);}else{self.neutral_seen=false;}
             return None;
         };
         if let Some(last)=self.last_receipt{
-            if r.continuity<last.continuity||r.at<last.at||
-                (r.at==last.at&&(r.continuity!=last.continuity||r.pointer!=last.pointer)){
+            if r.continuity<last.continuity||r.contact<last.contact||r.at<last.at||
+                (r.at==last.at&&(r.continuity!=last.continuity||r.contact!=last.contact||r.pointer!=last.pointer)){
                 self.revoke(now);return None;
             }
             if r.continuity!=last.continuity{self.neutral_seen=false;}
@@ -69,6 +86,42 @@ impl Window{
         // A held finger from another C5 window, a stalled render, or a gap
         // in worker receipts needs a new in-window verified neutral.
         match r.pointer{None=>{self.neutral_seen=true;None},Some(p) if self.neutral_seen=>Some(p),_=>None}
+    }
+}
+// Local presentation authority only; never on the wire or in a game/input
+// path. A selected active sample remains drawable for <100 ms, AND the
+// worker must still report the same uninterrupted contact. New coordinates
+// of that contact are allowed (otherwise moving fingers flicker every time
+// the worker publishes during a draw). A release+retouch ABA is not allowed.
+#[derive(Clone,Copy)] pub(super) struct Active {
+    pub pointer:Pointer,epoch:u64,selected:Instant,receipt:Receipt,
+}
+impl Active {
+    fn current(self,now:Instant,latest:Option<Receipt>)->bool {
+        now.checked_duration_since(self.selected).is_some_and(|age|age<FRESH)&&
+            now.checked_duration_since(self.receipt.at).is_some_and(|age|age<FRESH)&&
+            latest.is_some_and(|r|r.continuity==self.receipt.continuity&&r.contact==self.receipt.contact&&r.pointer.is_some()&&
+                r.at>=self.receipt.at&&now.checked_duration_since(r.at).is_some_and(|age|age<FRESH)&&
+                (r.at!=self.receipt.at||r.pointer==self.receipt.pointer))
+    }
+}
+pub(super) struct Sample {pub status:&'static str,pub neutral:bool,pub active:Option<Active>}
+impl Window {
+    fn sample(&mut self,epoch:Option<u64>,now:Instant,live:bool,receipt:Option<Receipt>)->Sample {
+        let receipt=receipt.filter(|r|live&&now.checked_duration_since(r.at).is_some_and(|age|age<FRESH));
+        let pointer=self.observe(epoch,now,receipt);
+        let active=pointer.zip(self.last_receipt).zip(epoch).map(|((pointer,receipt),epoch)|Active{pointer,epoch,selected:now,receipt});
+        // Status and pointer come from the same observation, not two
+        // separately sampled mailbox reads.
+        Sample{status:if !live{"retired"}else if receipt.is_some(){"ready"}else{"pending"},neutral:self.neutral_ready(),active}
+    }
+    fn validate_active(&mut self,active:Active,now:Instant,live:bool,receipt:Option<Receipt>)->bool {
+        let receipt=receipt.filter(|r|live&&now.checked_duration_since(r.at).is_some_and(|age|age<FRESH));
+        if self.epoch==Some(active.epoch)&&self.neutral_ready()&&active.current(now,receipt){return true;}
+        // Apply the same existing Window fence to failures encountered
+        // during rendering, not only to observations on the next tick.
+        if self.epoch==Some(active.epoch){self.observe(Some(active.epoch),now,receipt);}
+        false
     }
 }
 struct Shared{run:AtomicBool,latest:Mutex<Option<Receipt>>}
@@ -82,7 +135,15 @@ impl Client{
     fn current(&self)->Option<Receipt>{if !self.shared.run.load(Ordering::Acquire){return None;}let r=(*self.shared.latest.lock().ok()?)?;
         (Instant::now().checked_duration_since(r.at).is_some_and(|age|age<FRESH)&&self.shared.run.load(Ordering::Acquire)).then_some(r)}
     pub fn status(&self)->&'static str{if !self.shared.run.load(Ordering::Acquire){"retired"}else if self.current().is_some(){"ready"}else{"pending"}}
-    pub fn window_pointer(&self,window:&mut Window,epoch:Option<u64>)->Option<Pointer>{let receipt=self.current();window.observe(epoch,Instant::now(),receipt)}
+    pub(super) fn observe_window(&self,window:&mut Window,epoch:Option<u64>)->Sample {
+        let receipt=self.current();let now=Instant::now();let live=self.shared.run.load(Ordering::Acquire);
+        window.sample(epoch,now,live,receipt)
+    }
+    pub(super) fn presentation_current(&self,window:&mut Window,active:Active)->bool {
+        let receipt=self.current();let now=Instant::now();let live=self.shared.run.load(Ordering::Acquire);
+        window.validate_active(active,now,live,receipt)
+    }
+    #[cfg(test)]fn window_pointer(&self,window:&mut Window,epoch:Option<u64>)->Option<Pointer>{self.observe_window(window,epoch).active.map(|a|a.pointer)}
     #[cfg(test)]fn pointer_after(&self,opened:Instant)->Option<Pointer>{let r=self.current()?;if r.at<=opened{return None;}r.pointer}
     pub fn cancel(&self){self.shared.run.store(false,Ordering::Release);if let Ok(mut r)=self.shared.latest.lock(){*r=None;}}
     pub fn stop(&mut self){self.cancel();if let Some(t)=self.thread.take(){let _=t.join();}}
@@ -103,8 +164,15 @@ fn run(port:u16,token:[u8;16],state:&Shared){
     while state.run.load(Ordering::Acquire){
         let started=Instant::now();let mut b=[0;48];if exchange(&mut s,&request(token,seq),&mut b,state).is_none(){return;}
         let Some(pointer)=decode(&b,token,seq)else{return;};
-        let Some(receipt)=continuity.publish(started,pointer)else{return;};
-        if !state.run.load(Ordering::Acquire){return;}if let Ok(mut latest)=state.latest.lock(){*latest=Some(receipt);}else{return;}
+        {
+            let Ok(mut latest)=state.latest.lock()else{return;};
+            if !state.run.load(Ordering::Acquire){return;}
+            // Timestamp the replacement under the mailbox monitor. A
+            // preempted worker must not certify continuity at request
+            // start (or before waiting for this publication lock).
+            let Some(receipt)=continuity.publish(started,Instant::now(),pointer)else{return;};
+            *latest=Some(receipt);
+        }
         if seq==i64::MAX as u64{return;}seq+=1;thread::sleep(Duration::from_millis(20));
     }
 }
@@ -116,7 +184,7 @@ fn run(port:u16,token:[u8;16],state:&Shared){
         assert!(decode(&response(t,1,65536,0,1),t,1).is_none());assert!(decode(&response(t,1,1,0,0),t,1).is_none());assert!(decode(&response(t,1,0,0,2),t,1).is_none());assert!(decode(&response(t,1,0,0,0),t,2).is_none());assert!(decode(&response(t,1,0,0,0),[2;16],1).is_none());}
     #[test]fn window_rejects_straddled_replies_held_touch_and_missing_freshness(){
         let t=Instant::now();let at=|ms|t+Duration::from_millis(ms);let p=Pointer{x:123,y:456};
-        let r=|ms,pointer|Some(Receipt{at:at(ms),pointer,continuity:1});let mut w=Window::default();
+        let r=|ms,pointer|Some(Receipt{at:at(ms),pointer,continuity:1,contact:1});let mut w=Window::default();
         // First menu opens after an old request went out; even its late
         // neutral reply is not a neutral observation in the new window.
         assert_eq!(w.observe(Some(1),at(10),r(5,None)),None);
@@ -137,7 +205,7 @@ fn run(port:u16,token:[u8;16],state:&Shared){
         assert_eq!(w.observe(Some(1),at(195),r(194,Some(p))),None);
     }
     #[test]fn epoch_change_without_rendered_close_requires_new_neutral(){
-        let t=Instant::now();let at=|ms|t+Duration::from_millis(ms);let p=Pointer{x:123,y:456};let r=|ms,pointer|Some(Receipt{at:at(ms),pointer,continuity:1});let mut w=Window::default();
+        let t=Instant::now();let at=|ms|t+Duration::from_millis(ms);let p=Pointer{x:123,y:456};let r=|ms,pointer|Some(Receipt{at:at(ms),pointer,continuity:1,contact:1});let mut w=Window::default();
         assert_eq!(w.observe(Some(1),at(10),None),None);assert_eq!(w.observe(Some(1),at(20),r(15,None)),None);
         assert_eq!(w.observe(Some(1),at(30),r(25,Some(p))),Some(p));
         assert_eq!(w.observe(Some(2),at(40),r(35,Some(p))),None);assert!(!w.neutral_ready());
@@ -149,26 +217,57 @@ fn run(port:u16,token:[u8;16],state:&Shared){
         let t=Instant::now();let at=|ms|t+Duration::from_millis(ms);let p=Pointer{x:123,y:456};
         let mut worker=Continuity::default();let mut w=Window::default();
         assert_eq!(w.observe(Some(1),at(0),None),None);
-        let neutral=worker.publish(at(1),None).unwrap();
+        let neutral=worker.publish(at(1),at(1),None).unwrap();
         assert_eq!(w.observe(Some(1),at(2),Some(neutral)),None);assert!(w.neutral_ready());
-        let held=worker.publish(at(20),Some(p)).unwrap();
+        let held=worker.publish(at(20),at(20),Some(p)).unwrap();
         assert_eq!(w.observe(Some(1),at(21),Some(held)),Some(p));
         // Renderer did observe the old sample repeatedly; no render gap.
         assert_eq!(w.observe(Some(1),at(90),Some(held)),Some(p));
         // The worker never published another sample for >=100ms, but a
         // fresh active arrives before the renderer observes any stale age.
-        let after=worker.publish(at(120),Some(p)).unwrap();
+        let after=worker.publish(at(120),at(120),Some(p)).unwrap();
         assert_ne!(after.continuity,held.continuity);
         assert_eq!(w.observe(Some(1),at(121),Some(after)),None);assert!(!w.neutral_ready());
-        assert_eq!(w.observe(Some(1),at(130),worker.publish(at(129),None)),None);assert!(w.neutral_ready());
-        assert_eq!(w.observe(Some(1),at(140),worker.publish(at(139),Some(p))),Some(p));
-        assert!(worker.publish(at(138),None).is_none());
-        let mut saturated=Continuity{previous:Some(at(1)),generation:u64::MAX};
-        assert!(saturated.publish(at(101),None).is_none());
+        assert_eq!(w.observe(Some(1),at(130),worker.publish(at(129),at(129),None)),None);assert!(w.neutral_ready());
+        assert_eq!(w.observe(Some(1),at(140),worker.publish(at(139),at(139),Some(p))),Some(p));
+        assert!(worker.publish(at(138),at(138),None).is_none());
+        let mut saturated=Continuity{previous:Some((at(1),at(1))),generation:u64::MAX,..Default::default()};
+        assert!(saturated.publish(at(101),at(101),None).is_none());
+    }
+    #[test]fn delayed_publication_cannot_hide_a_receipt_expiry_between_render_ticks(){
+        let t=Instant::now();let at=|ms|t+Duration::from_millis(ms);
+        let p=Pointer{x:123,y:456};let mut worker=Continuity::default();let mut w=Window::default();
+        assert_eq!(w.observe(Some(1),at(0),None),None);
+        let neutral=worker.publish(at(1),at(10),None).unwrap();
+        assert_eq!(w.observe(Some(1),at(11),Some(neutral)),None);
+        let held=worker.publish(at(20),at(70),Some(p)).unwrap();
+        assert_eq!(w.observe(Some(1),at(110),Some(held)),Some(p));
+        // Request starts at 90 (<100ms after previous start), replies at
+        // 130 (<80ms I/O), but the old receipt lost authority at 120.
+        // The renderer observed neither the intervening stale gap nor a
+        // neutral, and its two render ticks were only 30ms apart.
+        let delayed=worker.publish(at(90),at(130),Some(p)).unwrap();
+        assert_eq!(w.observe(Some(1),at(140),Some(delayed)),None);
+        assert!(!w.neutral_ready());
+    }
+    #[test]fn publication_overlap_boundary_and_clock_regression_are_strict(){
+        let t=Instant::now();let at=|ms|t+Duration::from_millis(ms);let p=Pointer{x:1,y:2};let mut worker=Continuity::default();
+        let first=worker.publish(at(10),at(20),None).unwrap();
+        // A sequential request cannot precede the previous publication;
+        // a future request start or already-expired sample cannot publish.
+        assert!(worker.publish(at(19),at(21),Some(p)).is_none());
+        assert!(worker.publish(at(30),at(29),None).is_none());
+        assert!(worker.publish(at(30),at(130),None).is_none());
+        let overlap=worker.publish(at(50),at(109),Some(p)).unwrap();
+        assert_eq!(overlap.continuity,first.continuity); // old receipt still valid at +99ms
+        let exact=worker.publish(at(110),at(150),Some(p)).unwrap();
+        assert_ne!(exact.continuity,overlap.continuity); // >=100ms publication gap
+        assert_eq!(exact.contact,overlap.contact); // no observed touch release
+        assert_eq!(exact.at,at(110)); // never use publication time as receipt age
     }
     #[test]fn render_gap_and_replayed_receipt_require_fresh_neutral(){
         let t=Instant::now();let at=|ms|t+Duration::from_millis(ms);let p=Pointer{x:123,y:456};
-        let r=|ms,pointer|Some(Receipt{at:at(ms),pointer,continuity:1});let mut w=Window::default();
+        let r=|ms,pointer|Some(Receipt{at:at(ms),pointer,continuity:1,contact:1});let mut w=Window::default();
         assert_eq!(w.observe(Some(1),at(0),None),None);
         assert_eq!(w.observe(Some(1),at(2),r(1,None)),None);
         assert_eq!(w.observe(Some(1),at(20),r(19,Some(p))),Some(p));
@@ -186,6 +285,62 @@ fn run(port:u16,token:[u8;16],state:&Shared){
         assert_eq!(w.observe(Some(1),at(134),r(133,Some(p))),None);
         assert_eq!(w.observe(Some(1),at(136),r(135,None)),None);
         assert_eq!(w.observe(Some(1),at(137),r(136,Some(p))),Some(p));
+    }
+    #[test]fn active_presentation_ticket_fences_expiry_release_retouch_and_worker_gap(){
+        let t=Instant::now();let at=|ms|t+Duration::from_millis(ms);
+        let p=Pointer{x:123,y:456};let moved=Pointer{x:124,y:458};let mut worker=Continuity::default();
+        let mut window=Window::default();
+        window.observe(Some(1),at(0),None);
+        let neutral=worker.publish(at(1),at(1),None).unwrap();
+        assert_eq!(window.observe(Some(1),at(2),Some(neutral)),None);
+        let held=worker.publish(at(20),at(20),Some(p)).unwrap();
+        assert_eq!(window.observe(Some(1),at(21),Some(held)),Some(p));
+        let ticket=Active{pointer:p,epoch:1,selected:at(21),receipt:held};
+        assert!(ticket.current(at(21),Some(held)));
+        let moving=worker.publish(at(40),at(40),Some(moved)).unwrap();
+        // Continuous movement does not cause the texture to flicker at
+        // every worker update while the selected coordinate is still fresh.
+        assert_eq!(moving.contact,held.contact);
+        assert!(ticket.current(at(41),Some(moving)));
+        assert!(!ticket.current(at(20),Some(held))); // local time before selection
+        assert!(!ticket.current(at(41),None));
+        let release=worker.publish(at(60),at(60),None).unwrap();
+        assert!(!ticket.current(at(61),Some(release)));
+        let retouch=worker.publish(at(61),at(61),Some(p)).unwrap();
+        assert_eq!(retouch.continuity,held.continuity);
+        assert_ne!(retouch.contact,held.contact);
+        // Release and retouch were not rendered at all, even the pointer
+        // coordinate is identical. The old texture has lost its authority.
+        assert!(!ticket.current(at(62),Some(retouch)));
+        assert_eq!(window.observe(Some(1),at(62),Some(retouch)),Some(p));
+        let replacement=Active{pointer:p,epoch:1,selected:at(62),receipt:retouch};
+        let still_moving=worker.publish(at(150),at(150),Some(moved)).unwrap();
+        assert!(replacement.current(at(160),Some(still_moving)));
+        assert!(!replacement.current(at(161),Some(still_moving))); // exactly 100 ms old
+        let after_gap=worker.publish(at(250),at(250),Some(p)).unwrap();
+        assert_ne!(after_gap.continuity,retouch.continuity);
+        let before_gap=Active{pointer:moved,epoch:1,selected:at(151),receipt:still_moving};
+        assert!(!before_gap.current(at(251),Some(after_gap)));
+        let mut overflow=Continuity{contact:u64::MAX,previous_active:Some(false),..Default::default()};
+        assert!(overflow.publish(at(1),at(1),Some(p)).is_none());
+    }
+    #[test]fn same_snapshot_active_hint_and_ticket_invalidate_when_client_retires(){
+        let now=Instant::now();let at=|ms|now+Duration::from_millis(ms);
+        let p=Pointer{x:12,y:34};let mut window=Window::default();let mut worker=Continuity::default();
+        window.observe(Some(4),at(0),None);
+        let neutral=worker.publish(at(5),at(5),None).unwrap();window.observe(Some(4),at(6),Some(neutral));
+        let active=worker.publish(at(20),at(20),Some(p)).unwrap();
+        let sample=window.sample(Some(4),at(21),true,Some(active));
+        assert_eq!(sample.status,"ready");assert!(sample.neutral);let ticket=sample.active.unwrap();assert_eq!(ticket.pointer,p);
+        assert!(window.validate_active(ticket,at(22),true,Some(active)));
+        // Cancellation/retirement must suppress even a still-fresh cached receipt.
+        assert!(!window.validate_active(ticket,at(23),false,Some(active)));assert!(!window.neutral_ready());
+        let sample=window.sample(Some(4),at(24),false,Some(active));
+        assert_eq!(sample.status,"retired");assert!(!sample.neutral);assert!(sample.active.is_none());
+        // An expired sample cannot retain a ready hint just because the
+        // worker thread is still running.
+        let sample=window.sample(Some(4),at(120),true,Some(active));
+        assert_eq!(sample.status,"pending");assert!(!sample.neutral);assert!(sample.active.is_none());
     }
     #[test]fn real_local_socket_lifecycle_and_open_ticket(){let t=[7;16];let l=TcpListener::bind(("127.0.0.1",0)).unwrap();let port=l.local_addr().unwrap().port();
         let server=thread::spawn(move||{let (mut s,_)=l.accept().unwrap();s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();let mut q=[0;32];

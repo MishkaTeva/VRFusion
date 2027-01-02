@@ -416,7 +416,8 @@ if((Read-RenderCapJournal $paths).Config -cne $paths.Config){throw 'UTF8 journal
         # owner observations and transient read failures. No real OpenVR lookup,
         # system process scans or shared runtime lease mutex.
         for scenario in ("recovery-dead","normal-dead-after-ready","recovery-other-owner",
-                         "normal-other-owner","recovery-live","normal-not-live","recovery-empty"):
+                         "normal-other-owner","recovery-live","normal-not-live","recovery-empty",
+                         "recovery-superseded-pid","recovery-superseded-ticks","normal-superseded-ticks"):
             with self.subTest(scenario=scenario), tempfile.TemporaryDirectory(prefix="vrfusion watchdog retry ") as directory:
                 d=Path(directory).resolve(strict=True)
                 local=d/"local"; runtime=d/"runtime"; config=d/"config"
@@ -442,6 +443,7 @@ if((Read-RenderCapJournal $paths).Config -cne $paths.Config){throw 'UTF8 journal
                     journal_before=journal.read_bytes()
                 ready=journal.parent/f"render-cap-watchdog-{owner_pid}-{owner_ticks}.ready"
                 calls=d/"calls.txt"
+                successor=d/"successor.json"
                 module=d/MODULE.name
                 module.write_text(MODULE.read_text(encoding="utf-8-sig")+r"""
 $script:originalPaths=${function:Get-RenderCapPaths}
@@ -467,22 +469,35 @@ function Start-Sleep {
 }
 function Test-RenderCapOwner($Record) {
     if($env:VRF_TEST_CASE -eq 'recovery-live'){return $true}
-    if($env:VRF_TEST_CASE -eq 'normal-dead-after-ready'){return ![IO.File]::Exists($env:VRF_TEST_READY)}
+    if($env:VRF_TEST_CASE -eq 'normal-dead-after-ready' -or $env:VRF_TEST_CASE -like 'normal-superseded-*'){return ![IO.File]::Exists($env:VRF_TEST_READY)}
     return $false
 }
 function Enter-RenderCapMutex([scriptblock]$Heartbeat) {
     $mutex=[Threading.Mutex]::new()
     if(!$mutex.WaitOne(0)){throw 'fixture lock not acquired'}
+    # Model a successor that published its own lease atomically under the shared
+    # lock, after the watchdog's outer owner read but before its acquire.
+    # The successor is already dead. Its recovery belongs to its own watcher
+    # or explicit startup, not the old owner's recovery-only request.
+    if($env:VRF_TEST_CASE -like '*-superseded-*'){
+        $fixturePaths=& $script:originalPaths
+        $newOwner=& $script:originalJournal $fixturePaths
+        if($env:VRF_TEST_CASE.EndsWith('-pid')){$newOwner.OwnerPid=1235}
+        else {$newOwner.OwnerTicks='4322'}
+        $json=$newOwner | ConvertTo-Json -Compress
+        [IO.File]::WriteAllText($fixturePaths.Journal,$json)
+        [IO.File]::WriteAllText($env:VRF_TEST_SUCCESSOR,$json)
+    }
     return $mutex
 }
-function Open-RenderCapApi { param($Paths) }
+function Open-RenderCapApi { param($Paths); [IO.File]::AppendAllText($env:VRF_TEST_CALLS,"api"+[Environment]::NewLine) }
 function Get-Process { param($Name,$Id,$ErrorAction) }
 """,encoding="utf-8-sig")
                 watchdog=d/"SteamVR_Render_Cap_Watchdog.ps1"
                 shutil.copyfile(ROOT/watchdog.name,watchdog)
                 environment={**os.environ,"LOCALAPPDATA":str(local),
                              "VRF_TEST_CASE":scenario,"VRF_TEST_CALLS":str(calls),
-                             "VRF_TEST_READY":str(ready)}
+                             "VRF_TEST_READY":str(ready),"VRF_TEST_SUCCESSOR":str(successor)}
                 command=[PWSH,"-NoProfile","-NonInteractive","-File",str(watchdog),
                          "-OwnerPid",str(owner_pid),"-OwnerTicks",owner_ticks]
                 if scenario.startswith("recovery-"):
@@ -494,8 +509,14 @@ function Get-Process { param($Name,$Id,$ErrorAction) }
                 self.assertEqual(calls.read_text().splitlines()[:5],
                                  ["paths","paths","journal","paths","journal"],
                                  "transient initial reads were not retried")
-                self.assertEqual(ready.exists(),scenario=="normal-dead-after-ready")
-                if recovered:
+                self.assertEqual(ready.exists(),scenario=="normal-dead-after-ready" or scenario.startswith("normal-superseded-"))
+                if "-superseded-" in scenario:
+                    self.assertTrue(successor.is_file(),"fixture did not publish successor at lock acquisition")
+                    self.assertNotIn("api",calls.read_text().splitlines(),"stale watcher opened runtime API")
+                    self.assertEqual(target.read_bytes(),before,"stale watcher restored successor's setting")
+                    self.assertTrue(journal.is_file(),"stale watcher removed successor's lease")
+                    self.assertEqual(journal.read_bytes(),successor.read_bytes(),"successor lease was changed")
+                elif recovered:
                     self.assertFalse(journal.exists())
                     restored=json.loads(target.read_text())
                     self.assertEqual(restored["steamvr"]["maxRecommendedResolution"],900)

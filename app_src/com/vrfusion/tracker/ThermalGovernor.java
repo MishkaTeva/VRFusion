@@ -81,6 +81,11 @@ final class ThermalGovernor {
     private int warmStreak;
     private int hotStreak;
     private int recoverStreak;
+    // Highest pressure observed from each individual validated source during
+    // this warning episode (including its preceding consecutive enter streak).
+    // A lower-level contributor need not block a higher-level recovery, but
+    // it must provide its own recovery evidence before crossing its level.
+    private Level headroomPressure = Level.NORMAL, temperaturePressure = Level.NORMAL;
     private boolean lastCodecUnstable;
     private boolean hasLastTime;
     private long lastTimeMs;
@@ -98,7 +103,12 @@ final class ThermalGovernor {
         warmStreak = 0;
         hotStreak = 0;
         recoverStreak = 0;
+        clearPressure();
         lastCodecUnstable = false;
+    }
+
+    private void clearPressure() {
+        headroomPressure = temperaturePressure = Level.NORMAL;
     }
 
     Level level() { return level; }
@@ -123,6 +133,7 @@ final class ThermalGovernor {
             warmStreak = 0;
             hotStreak = 0;
             recoverStreak = 0;
+            if (level == Level.UNKNOWN || level == Level.NORMAL) clearPressure();
         }
         hasLastTime = true;
         lastTimeMs = s.nowMs;
@@ -137,6 +148,7 @@ final class ThermalGovernor {
         final boolean critical = (validHeadroom && s.headroom >= ENTER_CRIT_HEADROOM)
                 || (validTemp && s.batteryTempC10 >= ENTER_CRIT_TEMP_C10);
         if (critical) {
+            notePressure(validHeadroom, s.headroom, validTemp, s.batteryTempC10);
             level = Level.CRITICAL;
             warmStreak = 0;
             hotStreak = 0;
@@ -145,6 +157,8 @@ final class ThermalGovernor {
         }
 
         final Level candidate = classifyEnter(validHeadroom, s.headroom, validTemp, s.batteryTempC10);
+        if ((level == Level.UNKNOWN || level == Level.NORMAL) && candidate == Level.NORMAL) clearPressure();
+        else notePressure(validHeadroom, s.headroom, validTemp, s.batteryTempC10);
         if (level == Level.UNKNOWN) {
             level = Level.NORMAL;
             warmStreak = 0;
@@ -203,7 +217,21 @@ final class ThermalGovernor {
                 recoverStreak = 0;
             }
         }
+        // A proven return to NORMAL starts a new warning episode. While
+        // merely pending enter evidence, preserve its contributing sources.
+        if (level == Level.NORMAL && warmStreak == 0 && hotStreak == 0) clearPressure();
         return decisionFor(level, codecUnstable);
+    }
+
+    private void notePressure(boolean validH, float h, boolean validT, int t) {
+        if (validH) {
+            Level source = h >= ENTER_CRIT_HEADROOM ? Level.CRITICAL : classifyEnter(true, h, false, 0);
+            if (source.ordinal() > headroomPressure.ordinal()) headroomPressure = source;
+        }
+        if (validT) {
+            Level source = t >= ENTER_CRIT_TEMP_C10 ? Level.CRITICAL : classifyEnter(false, 0, true, t);
+            if (source.ordinal() > temperaturePressure.ordinal()) temperaturePressure = source;
+        }
     }
 
     private static boolean isOutOfOrderOrStaleGap(long lastMs, long nowMs) {
@@ -221,7 +249,14 @@ final class ThermalGovernor {
         return Level.NORMAL;
     }
 
-    private static boolean canStepDown(Level cur, boolean validH, float h, boolean validT, int t) {
+    private boolean canStepDown(Level cur, boolean validH, float h, boolean validT, int t) {
+        // Missing data from a source that participated at this warning level
+        // cannot serve as evidence that the source cooled. If that source
+        // never exerted this level of pressure, the valid other sensor may
+        // recover normally. All currently valid sensors must still be below
+        // their existing exit thresholds.
+        if ((!validH && headroomPressure.ordinal() >= cur.ordinal())
+                || (!validT && temperaturePressure.ordinal() >= cur.ordinal())) return false;
         switch (cur) {
             case CRITICAL:
                 return (!validH || h < ENTER_HOT_HEADROOM) && (!validT || t < ENTER_HOT_TEMP_C10);

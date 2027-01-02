@@ -163,6 +163,19 @@ int main() {
         pose.measured=true;profile.scope.owner=5;
         assert(Evaluate(true,selected,pose,profile,110).status==Status::Unknown);
     }
+    // Duplicate timestamp is ignored without wiping history; speed boundary is exact.
+    {
+        ThrowVelocityHistory h;
+        assert(h.Observe(true, 11, 500, {11.0, 0.0, 0.0}, true));
+        assert(!h.Observe(true, 11, 500, {3.0, 0.0, 0.0}, true));
+        const auto kept = h.EstimateRelease(true, 11, 510);
+        assert(kept.valid && kept.usedSamples == 1 && near(kept.velocity.x, 11.0));
+        assert(h.Observe(true, 11, 520, {12.0, 0.0, 0.0}, true));
+        assert(h.EstimateRelease(true, 11, 525).valid);
+        assert(!h.Observe(true, 11, 530, {12.001, 0.0, 0.0}, true));
+        assert(h.Size() == 0 && !h.EstimateRelease(true, 11, 530).valid);
+    }
+
     std::cout << "THROW_VELOCITY_HISTORY_PASS\n";
     return 0;
 }

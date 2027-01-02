@@ -14,9 +14,11 @@ import native_preflight as preflight
 
 class NativePreflight(unittest.TestCase):
     def test_exact_groups_and_gpu_link_only(self):
-        self.assertEqual(len(preflight.DETERMINISTIC), 40)
+        self.assertEqual(len(preflight.DETERMINISTIC), 41)
         self.assertEqual(len(preflight.NATIVE), 13)
-        self.assertEqual(len(preflight.GROUPS["all"]), 53)
+        self.assertEqual(len(preflight.GROUPS["all"]), 54)
+        manual = next(f for f in preflight.DETERMINISTIC if f.source == "tools/diagnostics/test_manual_input.cpp")
+        self.assertEqual((manual.flags, manual.includes, manual.libraries, manual.run), (preflight.OPT, (), (), True))
         self.assertEqual({f.source for f in preflight.QUICK}, {
             "tests/test_kvri_parser_properties.cpp",
             "tools/native_nvenc/test_stereo_downscale_session.cpp",

@@ -2,7 +2,7 @@
 //! Selecting an entry edits the draft only; the existing Save action owns connection.
 use eframe::egui;
 use crate::{adb_client::{self,Cancel,Device,Error},phone_target::exact_adb_target,Text};
-use std::{net::SocketAddr,sync::{Arc,mpsc::{self,Receiver,TryRecvError}},thread,time::{Duration,Instant}};
+use std::{net::SocketAddr,sync::{Arc,mpsc::{self,Receiver,TryRecvError}},thread::{self,JoinHandle},time::{Duration,Instant}};
 
 const MAX_AGE:Duration=Duration::from_secs(10);
 const MAX_FILTER_CHARS:usize=64;
@@ -57,11 +57,14 @@ pub(super) struct Inventory {
     start:Option<Instant>,
     last:Option<Instant>,
     pending:Option<Pending>,
+    // Cancellation revokes publication immediately, but the worker still
+    // occupies its slot until the local smartsocket query actually returns.
+    worker:Option<JoinHandle<()>>,
     rows:Vec<Device>,
     filter:String,
 }
 impl Default for Inventory {
-    fn default()->Self {Self{status:Status::Idle,scope:None,start:None,last:None,pending:None,rows:Vec::new(),filter:String::new()}}
+    fn default()->Self {Self{status:Status::Idle,scope:None,start:None,last:None,pending:None,worker:None,rows:Vec::new(),filter:String::new()}}
 }
 impl Drop for Inventory {fn drop(&mut self){self.clear();}}
 
@@ -100,19 +103,38 @@ impl Inventory {
         false
     }
     fn reserve(&mut self,scope:&str,now:Instant)->(Arc<Cancel>,mpsc::Sender<Result<Vec<Device>,Error>>){
+        debug_assert!(self.worker.is_none(),"inventory worker still owns the slot");
         self.clear();let cancel=Arc::new(Cancel::default());let(tx,rx)=mpsc::channel();
         self.status=Status::Scanning;self.scope=Some(scope.to_owned());self.start=Some(now);self.last=Some(now);
         self.pending=Some(Pending{cancel:cancel.clone(),rx});(cancel,tx)
     }
-    fn start(&mut self,scope:&str,now:Instant){
+    fn can_start(&self,scope:Option<&str>)->bool{
+        scope.is_some() && self.status!=Status::Scanning && self.worker.is_none()
+    }
+    fn start_with(&mut self,scope:&str,now:Instant,spawn:impl FnOnce(Arc<Cancel>,mpsc::Sender<Result<Vec<Device>,Error>>)->Option<JoinHandle<()>>)->bool{
+        self.reconcile(Some(scope),now);
+        if !self.can_start(Some(scope)){return false;}
         let(cancel,tx)=self.reserve(scope,now);
-        let worker=thread::Builder::new().name("vrfusion-adb-inventory".into()).spawn(move||{
+        self.worker=spawn(cancel,tx);
+        if self.worker.is_none(){self.pending=None;self.status=Status::Failed;}
+        true
+    }
+    fn start(&mut self,scope:&str,now:Instant){
+        self.start_with(scope,now,|cancel,tx|thread::Builder::new().name("vrfusion-adb-inventory".into()).spawn(move||{
             let result=if Instant::now().checked_duration_since(now).is_some_and(|age|age<MAX_AGE){adb_client::devices(&cancel)}else{Err(Error::Timeout)};
             let _=tx.send(result);
-        });
-        if worker.is_err(){self.pending=None;self.status=Status::Failed;}
+        }).ok());
     }
     pub(super) fn reconcile(&mut self,scope:Option<&str>,now:Instant){
+        // Reap even when hidden or retired. An enqueued result is not proof
+        // that the previous worker has finished; it cannot start another scan.
+        if self.worker.as_ref().is_some_and(|worker|worker.is_finished()){
+            let worker=self.worker.take().expect("finished inventory worker");
+            if worker.join().is_err() && self.status==Status::Scanning{
+                if let Some(p)=self.pending.take(){p.cancel.cancel();}
+                self.status=Status::Failed;
+            }
+        }
         if self.status==Status::Idle{return;}
         if scope!=self.scope.as_deref() || scope.is_none() || self.last.is_none_or(|t|now<t){
             self.clear();return;
@@ -120,6 +142,7 @@ impl Inventory {
         self.last=Some(now);
         if matches!(self.status,Status::Expired|Status::Cancelled){return;}
         if self.remaining(now).is_none(){self.retire(Status::Expired);return;}
+        if self.worker.is_some(){return;}
         if let Some(p)=self.pending.as_ref(){
             let result=match p.rx.try_recv(){Ok(r)=>r,Err(TryRecvError::Empty)=>return,Err(TryRecvError::Disconnected)=>Err(Error::Protocol)};
             self.pending=None;
@@ -164,7 +187,7 @@ impl Inventory {
     }
     pub(super) fn button(&mut self,ui:&mut egui::Ui,en:bool,scope:Option<&str>,now:Instant){
         self.reconcile(scope,now);
-        let enabled=scope.is_some() && self.status!=Status::Scanning;
+        let enabled=self.can_start(scope);
         if ui.add_enabled(enabled,egui::Button::new(Text::AdbInventoryList.get(en))).on_hover_text(Text::AdbInventoryRefresh.get(en)).clicked(){
             if let Some(scope)=scope{self.start(scope,Instant::now());}
         }
@@ -172,6 +195,10 @@ impl Inventory {
     pub(super) fn ui(&mut self,ui:&mut egui::Ui,en:bool,scope:Option<&str>,now:Instant)->Option<String>{
         self.reconcile(scope,now);
         if let Some(left)=self.remaining(now){ui.ctx().request_repaint_after(left);}
+        if scope.is_some() && self.worker.is_some() && self.status!=Status::Scanning{
+            ui.small(if en{"Finishing the previous ADB list request…"}else{"Завершается предыдущий запрос списка ADB…"});
+            ui.ctx().request_repaint_after(Duration::from_millis(100));
+        }
         match self.status{
             Status::Idle=>return None,
             Status::Scanning=>{
@@ -311,12 +338,94 @@ mod tests{
         assert!(!probe.cancel_scan(Some("different"),now));assert!(cancel.canceled());assert_eq!(probe.status,Status::Idle);
     }
     #[test]
-    fn refresh_retires_old_worker_and_does_not_mix_results(){
+    fn synthetic_reserve_retires_old_receiver_and_does_not_mix_results(){
         let now=Instant::now();let mut probe=Inventory::default();
         let(old,old_tx)=probe.reserve("old",now);let(_,new_tx)=probe.reserve("old",now+Duration::from_millis(1));
         assert!(old.canceled());assert!(old_tx.send(Ok(vec![row("OLD","device")])).is_err());
         new_tx.send(Ok(vec![row("NEW","device")])).unwrap();
         assert_eq!(probe.choose(Some("old"),now+Duration::from_millis(2),0).as_deref(),Some("NEW"));
+    }
+    // No ADB daemon or sockets: a controlled fixture worker proves that a
+    // queued reply and actual terminal thread are distinct events.
+    fn paused_worker(probe:&mut Inventory,scope:&str,at:Instant,serial:&'static str,queued_first:bool)->(Arc<Cancel>,mpsc::Sender<()>) {
+        let(release_tx,release_rx)=mpsc::channel();let(started_tx,started_rx)=mpsc::channel();
+        let mut token=None;
+        assert!(probe.start_with(scope,at,|cancel,tx|{
+            token=Some(cancel);
+            Some(thread::spawn(move||{
+                if queued_first{let _=tx.send(Ok(vec![row(serial,"device")]));}
+                let _=started_tx.send(());
+                let _=release_rx.recv();
+                if !queued_first{let _=tx.send(Ok(vec![row(serial,"device")]));}
+            }))
+        }));
+        started_rx.recv_timeout(Duration::from_secs(2)).unwrap();(token.unwrap(),release_tx)
+    }
+    fn wait_terminal(probe:&Inventory){
+        let deadline=Instant::now()+Duration::from_secs(2);
+        while !probe.worker.as_ref().unwrap().is_finished(){assert!(Instant::now()<deadline);thread::yield_now();}
+    }
+    #[test]
+    fn queued_reply_cannot_publish_or_release_slot_before_worker_terminal(){
+        let now=Instant::now();let mut probe=Inventory::default();
+        let(cancel,release)=paused_worker(&mut probe,"draft",now,"USB_FIXTURE",true);
+        let later=now+Duration::from_millis(1);probe.reconcile(Some("draft"),later);
+        assert_eq!(probe.status,Status::Scanning);assert!(probe.rows.is_empty());
+        assert_eq!(probe.choose(Some("draft"),later,0),None);
+        assert!(!probe.can_start(Some("draft")));
+        assert!(!probe.start_with("draft",later,|_,_|panic!("overlapping inventory")));
+        release.send(()).unwrap();wait_terminal(&probe);probe.reconcile(Some("draft"),later);
+        assert!(!cancel.canceled());assert!(probe.worker.is_none());assert_eq!(probe.status,Status::Ready);
+        assert_eq!(probe.choose(Some("draft"),later,0).as_deref(),Some("USB_FIXTURE"));
+    }
+    #[test]
+    fn cancel_expiry_focus_scope_and_rollback_hold_slot_until_terminal(){
+        for loss in 0..5{
+            let now=Instant::now();let mut probe=Inventory::default();
+            // Cancel races a queued success; other losses precede a late reply.
+            let(cancel,release)=paused_worker(&mut probe,"old",now,"OLD_FIXTURE",loss==0);
+            let at=if loss==1{now+MAX_AGE}else if loss==4{now-Duration::from_millis(1)}else{now+Duration::from_millis(1)};
+            match loss{
+                0=>{assert!(probe.cancel_scan(Some("old"),at));assert_eq!(probe.status,Status::Cancelled);}
+                1=>{probe.reconcile(Some("old"),at);assert_eq!(probe.status,Status::Expired);}
+                2=>{probe.reconcile(None,at);assert_eq!(probe.status,Status::Idle);}
+                3=>{probe.reconcile(Some("new"),at);assert_eq!(probe.status,Status::Idle);}
+                _=>{probe.reconcile(Some("old"),at);assert_eq!(probe.status,Status::Idle);}
+            }
+            assert!(cancel.canceled());assert!(probe.pending.is_none()&&probe.rows.is_empty());
+            assert!(!probe.start_with("new",at,|_,_|panic!("retired worker still running")));
+            assert!(!probe.can_start(Some("new")));assert!(probe.worker.is_some());
+            // Retired worker cannot be selected, even if its answer was queued.
+            assert_eq!(probe.choose(Some("new"),at,0),None);
+            // Actual bilingual finishing feedback while explicit refresh is blocked.
+            for en in [false,true]{
+                let ctx=egui::Context::default();
+                let out=ctx.run(egui::RawInput::default(),|ctx|{egui::CentralPanel::default().show(ctx,|ui|{
+                    probe.button(ui,en,Some("new"),at);assert!(probe.ui(ui,en,Some("new"),at).is_none());
+                });});
+                let expected=if en{"Finishing the previous ADB list request…"}else{"Завершается предыдущий запрос списка ADB…"};
+                assert!(out.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Text(t) if t.galley.text()==expected)));
+            }
+            release.send(()).unwrap();wait_terminal(&probe);probe.reconcile(Some("new"),at);
+            assert!(probe.worker.is_none());assert!(probe.rows.is_empty());assert!(probe.can_start(Some("new")));
+            // No automatic replacement; a new explicit start can now finish.
+            let(_,release)=paused_worker(&mut probe,"new",at,"NEW_FIXTURE",true);
+            release.send(()).unwrap();wait_terminal(&probe);
+            assert_eq!(probe.choose(Some("new"),at,0).as_deref(),Some("NEW_FIXTURE"));
+        }
+    }
+    #[test]
+    fn panicked_worker_never_publishes_queued_success_and_preserves_retry(){
+        let now=Instant::now();let mut probe=Inventory::default();
+        assert!(probe.start_with("draft",now,|_,tx|Some(thread::spawn(move||{
+            let _=tx.send(Ok(vec![row("OLD_FIXTURE","device")]));panic!("fixture worker failed after queue");
+        }))));
+        wait_terminal(&probe);probe.reconcile(Some("draft"),now);
+        assert_eq!(probe.status,Status::Failed);assert!(probe.rows.is_empty());assert!(probe.can_start(Some("draft")));
+        assert_eq!(probe.choose(Some("draft"),now,0),None);
+        let(_,release)=paused_worker(&mut probe,"draft",now,"NEW_FIXTURE",true);
+        release.send(()).unwrap();wait_terminal(&probe);
+        assert_eq!(probe.choose(Some("draft"),now,0).as_deref(),Some("NEW_FIXTURE"));
     }
     #[test]
     fn target_kind_distinguishes_exact_network_from_serial_and_other(){
